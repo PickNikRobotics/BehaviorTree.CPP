@@ -15,7 +15,7 @@ set(CMAKE_DISABLE_FIND_PACKAGE_ament_cmake TRUE CACHE BOOL "" FORCE)
 
 add_subdirectory("${BTCPP_SOURCE_DIR}" behaviortree_cpp)
 
-get_target_property(btcpp_compile_definitions behaviortree_cpp COMPILE_DEFINITIONS)
+get_target_property(btcpp_compile_definitions behaviortree_cpp_picknik COMPILE_DEFINITIONS)
 set(expected_definition "BTCPP_LIBRARY_VERSION=\"${BTCPP_EXPECTED_VERSION}\"")
 list(FIND btcpp_compile_definitions "${expected_definition}" expected_version_index)
 

@@ -28,6 +28,12 @@ set(BTCPP_LIB_DESTINATION lib)
 set(BTCPP_INCLUDE_DESTINATION include)
 set(BTCPP_BIN_DESTINATION bin)
 
+# Headers install under a package-scoped root so this fork can coexist with
+# upstream behaviortree_cpp on the same system (moveit_pro#20928). The exported
+# include dir below points consumers at the scoped root, so source code keeps
+# using #include "behaviortree_cpp/..." unchanged.
+set( BTCPP_INCLUDE_DESTINATION include/${PROJECT_NAME} )
+
 mark_as_advanced(
     BTCPP_EXTRA_LIBRARIES
     BTCPP_EXTRA_INCLUDE_DIRS
@@ -36,7 +42,7 @@ mark_as_advanced(
     BTCPP_BIN_DESTINATION )
 
 macro(export_btcpp_package)
-    ament_export_include_directories(include)
+    ament_export_include_directories(${BTCPP_INCLUDE_DESTINATION})
     ament_export_libraries(${BTCPP_LIBRARY})
     ament_export_targets(${BTCPP_LIBRARY}Targets)
     ament_package()

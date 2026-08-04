@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16.3) # version on Ubuntu Focal
 
-project(behaviortree_cpp VERSION 4.11.1 LANGUAGES C CXX)
+project(behaviortree_cpp_picknik VERSION 4.11.1 LANGUAGES C CXX)
 
 # create compile_commands.json
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -270,7 +270,7 @@ endif()
 target_include_directories(${BTCPP_LIBRARY}
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${BTCPP_INCLUDE_DESTINATION}>
     PRIVATE
         ${BTCPP_EXTRA_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR}/generated
@@ -308,6 +308,14 @@ else()
 endif()
 target_compile_options(${BTCPP_LIBRARY} PRIVATE ${BTCPP_WARNING_FLAGS})
 add_compile_options(${BTCPP_WARNING_FLAGS})
+
+# Versioned soname: consumers stamp libbehaviortree_cpp_picknik.so.4.11 into
+# DT_NEEDED, so an ABI-breaking fork rebase bumps the soname and stale binaries
+# fail loudly at load time instead of silently binding to the wrong layout.
+# Minor version bumps of the fork are treated as ABI breaks (moveit_pro#20928).
+set_target_properties(${BTCPP_LIBRARY} PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
 
 # Add fuzzing targets
 if(ENABLE_FUZZING)
