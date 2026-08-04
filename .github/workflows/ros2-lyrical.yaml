@@ -29,9 +29,9 @@ jobs:
               -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu
               -DCMAKE_BUILD_TYPE=Release
             AFTER_SCRIPT: >-
-              lib=$(find "$BASEDIR/target_ws/install" -name libbehaviortree_cpp.so);
-              echo "libbehaviortree_cpp.so installed at: ${lib:-NOT FOUND}";
-              [[ "$lib" == */install/behaviortree_cpp/lib/libbehaviortree_cpp.so ]]
+              lib=$(find "$BASEDIR/target_ws/install" -name libbehaviortree_cpp_picknik.so);
+              echo "libbehaviortree_cpp_picknik.so installed at: ${lib:-NOT FOUND}";
+              [[ "$lib" == */install/behaviortree_cpp_picknik/lib/libbehaviortree_cpp_picknik.so ]]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
