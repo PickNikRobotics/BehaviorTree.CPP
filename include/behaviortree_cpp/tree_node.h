@@ -31,6 +31,7 @@
 
 namespace BT
 {
+
 /// This information is used mostly by the XMLParser.
 struct TreeNodeManifest
 {
@@ -47,9 +48,9 @@ using NonPortAttributes = std::unordered_map<std::string, std::string>;
  * @brief Pre-conditions that can be attached to any node via XML attributes.
  *
  * Pre-conditions are evaluated in the order defined by this enum (FAILURE_IF first,
- * then SUCCESS_IF, then SKIP_IF, then WHILE_TRUE).
+ * then SUCCESS_IF, SKIP_IF, WHILE_TRUE, ONLY_IF and finally ON_START).
  *
- * **Important**: FAILURE_IF, SUCCESS_IF, and SKIP_IF are evaluated **only once**
+ * **Important**: all of them except WHILE_TRUE are evaluated **only once**
  * when the node transitions from IDLE (or SKIPPED) to another state.
  * They are NOT re-evaluated while the node is RUNNING.
  *
@@ -61,6 +62,11 @@ using NonPortAttributes = std::unordered_map<std::string, std::string>;
  *   If false when IDLE, return SKIPPED. If false when RUNNING, halt the node
  *   and return SKIPPED. This is the only pre-condition that can interrupt
  *   a running node.
+ * - `_onlyIf="<script>"`: If false when node is IDLE, return SKIPPED immediately
+ *   (the opposite of `_skipIf`).
+ * - `_onStart="<script>"`: Not a condition: the script is executed right before
+ *   the first tick() of the node, i.e. only if none of the pre-conditions above
+ *   returned a status.
  *
  * If you need a condition to be re-evaluated on every tick, use the
  * `<Precondition>` decorator node with `else="RUNNING"` instead of these attributes.
@@ -71,12 +77,17 @@ enum class PreCond
   SUCCESS_IF,
   SKIP_IF,
   WHILE_TRUE,
+  // new values are appended to the end to preserve ABI
+  ONLY_IF,
+  ON_START,
   COUNT_
 };
 
-static const std::array<std::string, 4> PreCondNames = {  //
-  "_failureIf", "_successIf", "_skipIf", "_while"
+static const std::array<std::string, 6> PreCondNames = {  //
+  "_failureIf", "_successIf", "_skipIf", "_while", "_onlyIf", "_onStart"
 };
+static_assert(PreCondNames.size() == size_t(PreCond::COUNT_),
+              "PreCondNames must have one entry per PreCond");
 
 enum class PostCond
 {
@@ -91,6 +102,8 @@ enum class PostCond
 static const std::array<std::string, 4> PostCondNames = {  //
   "_onHalted", "_onFailure", "_onSuccess", "_post"
 };
+static_assert(PostCondNames.size() == size_t(PostCond::COUNT_),
+              "PostCondNames must have one entry per PostCond");
 
 template <>
 [[nodiscard]] std::string toStr<BT::PostCond>(const BT::PostCond& cond);
@@ -130,13 +143,6 @@ struct NodeConfig
 
   std::map<PreCond, std::string> pre_conditions;
   std::map<PostCond, std::string> post_conditions;
-
-  // ABI: new members MUST be appended here, at the end of the struct.
-  // getInput<T>() is header-inlined into callers and dereferences config().manifest;
-  // inserting a member mid-struct shifts every following offset and makes binaries
-  // built against stock headers read garbage (see moveit_pro#20928).
-  // If missing port fields are automatically remapped (only relevant for subtrees).
-  bool auto_remapped = false;
 };
 
 // back compatibility
@@ -159,8 +165,7 @@ inline constexpr bool hasNodeFullCtor()
 class TreeNode
 {
 public:
-  using Ptr = std::shared_ptr<TreeNode>;
-  using ConstPtr = std::shared_ptr<const TreeNode>;
+  typedef std::shared_ptr<TreeNode> Ptr;
 
   /**
      * @brief TreeNode main constructor.
@@ -220,6 +225,21 @@ public:
      */
   [[nodiscard]] StatusChangeSubscriber
   subscribeToStatusChange(StatusChangeCallback callback);
+
+  /** Subscribe to writes to the blackboard key backing an input port.
+   * Unlike providedPorts(), this is an instance method: a callback may use
+   * node-specific state and getInput(). Retain the returned handle for as long
+   * as the callback should remain active. See Blackboard::subscribeToEntry()
+   * for threading and lifetime requirements.
+   *
+   * Constant inputs return an empty handle. Missing inputs, output-only ports
+   * and empty callbacks throw LogicError. Defaults and {=} remapping are
+   * supported. Changing the port mapping later does not rebind subscriptions.
+   * The subscription is bound to the blackboard entry, which is created with
+   * the port's type if it doesn't exist yet; unset() of the key drops it.
+   */
+  [[nodiscard]] Blackboard::EntryUpdatedSubscriber
+  subscribeToInputPort(const std::string& key, Blackboard::EntryUpdatedCallback callback);
 
   /** This method attaches to the TreeNode a callback with signature:
      *
@@ -290,20 +310,6 @@ public:
   [[nodiscard]] Expected<Timestamp> getInputStamped(const std::string& key,
                                                     T& destination) const;
 
-  /**
-   * @brief Same as getInputStamped(key, destination) but returns a structured
-   * PortInputError on failure, so callers can distinguish the different reasons
-   * a port read can fail (unwired manifest key vs. blackboard key missing vs.
-   * conversion failure, etc.). The `.message` field preserves the exact
-   * human-readable text getInputStamped() would have returned.
-   *
-   * @param key          the name of the port.
-   * @param destination  reference to the object where the value should be stored
-   */
-  template <typename T>
-  [[nodiscard]] nonstd::expected<Timestamp, PortInputError>
-  getInputStampedWithDiagnostic(const std::string& key, T& destination) const;
-
   /** Same as bool getInput(const std::string& key, T& destination)
    * but using optional.
    *
@@ -335,28 +341,6 @@ public:
     {
       return nonstd::make_unexpected(res.error());
     }
-  }
-
-  /** Value-returning convenience for getInputStampedWithDiagnostic().
-   *
-   * Returns the port value directly on success, or a nonstd::expected carrying
-   * the structured PortInputError on failure. Use this when you only need the
-   * value (not the Timestamp) but still want to distinguish the failure
-   * reasons the diagnostic variant exposes.
-   *
-   * @param key   the name of the port.
-   */
-  template <typename T>
-  [[nodiscard]] nonstd::expected<T, PortInputError>
-  getInputWithDiagnostic(const std::string& key) const
-  {
-    T out{};
-    auto res = getInputStampedWithDiagnostic(key, out);
-    if(res)
-    {
-      return out;
-    }
-    return nonstd::make_unexpected(res.error());
   }
 
   /**
@@ -521,8 +505,8 @@ T TreeNode::parseString(const std::string& str) const
 }
 
 template <typename T>
-inline nonstd::expected<Timestamp, PortInputError>
-TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) const
+inline Expected<Timestamp> TreeNode::getInputStamped(const std::string& key,
+                                                     T& destination) const
 {
   std::string port_value_str;
 
@@ -533,11 +517,10 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
   }
   else if(!config().manifest)
   {
-    return nonstd::make_unexpected(PortInputError{
-        PortError::ManifestMissing, StrCat("getInput() of node '", fullPath(),
-                                           "' failed because the manifest is "
-                                           "nullptr (WTF?) and the key: [",
-                                           key, "] is missing") });
+    return nonstd::make_unexpected(StrCat("getInput() of node '", fullPath(),
+                                          "' failed because the manifest is "
+                                          "nullptr (WTF?) and the key: [",
+                                          key, "] is missing"));
   }
   else
   {
@@ -545,21 +528,19 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
     auto port_manifest_it = config().manifest->ports.find(key);
     if(port_manifest_it == config().manifest->ports.end())
     {
-      return nonstd::make_unexpected(PortInputError{
-          PortError::ManifestKeyMissing, StrCat("getInput() of node '", fullPath(),
-                                                "' failed because the manifest doesn't "
-                                                "contain the key: [",
-                                                key, "]") });
+      return nonstd::make_unexpected(StrCat("getInput() of node '", fullPath(),
+                                            "' failed because the manifest doesn't "
+                                            "contain the key: [",
+                                            key, "]"));
     }
     const auto& port_info = port_manifest_it->second;
     // there is a default value
     if(port_info.defaultValue().empty())
     {
-      return nonstd::make_unexpected(PortInputError{
-          PortError::NoDefaultNoWiring, StrCat("getInput() of node '", fullPath(),
-                                               "' failed because nor the manifest or the "
-                                               "XML contain the key: [",
-                                               key, "]") });
+      return nonstd::make_unexpected(StrCat("getInput() of node '", fullPath(),
+                                            "' failed because nor the manifest or the "
+                                            "XML contain the key: [",
+                                            key, "]"));
     }
     if(port_info.defaultValue().isString())
     {
@@ -605,8 +586,7 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
       }
       catch(std::exception& ex)
       {
-        return nonstd::make_unexpected(PortInputError{
-            PortError::ConversionFailed, StrCat("getInput(): ", ex.what()) });
+        return nonstd::make_unexpected(StrCat("getInput(): ", ex.what()));
       }
       return Timestamp{};
     }
@@ -614,11 +594,8 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
 
     if(!config().blackboard)
     {
-      // clang-format off
-      return nonstd::make_unexpected(PortInputError{
-          PortError::InvalidBlackboard,
-          "getInput(): trying to access an invalid Blackboard" });
-      // clang-format on
+      return nonstd::make_unexpected("getInput(): trying to access "
+                                     "an invalid Blackboard");
     }
 
     if(auto entry = config().blackboard->getEntry(std::string(blackboard_key)))
@@ -635,34 +612,6 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
 
       if(!entry->value.empty())
       {
-        // Support vector<Any> -> vector<typename T::value_type> conversion.
-        // Only want to compile this path when T is a vector type.
-        if constexpr(is_vector<T>::value)
-        {
-          if(!std::is_same_v<T, std::vector<Any>> &&
-             any_value.type() == typeid(std::vector<Any>))
-          {
-            // If the object was originally placed on the blackboard as a vector<Any>, attempt to unwrap the vector
-            // elements according to the templated type.
-            auto any_vec = any_value.cast<std::vector<Any>>();
-            if(!any_vec.empty() &&
-               any_vec.front().type() != typeid(typename T::value_type))
-            {
-              return nonstd::make_unexpected(PortInputError{ PortError::CastFailed,
-                                                             "Invalid cast requested "
-                                                             "from vector<Any> to "
-                                                             "vector<typename "
-                                                             "T::value_type>."
-                                                             " Element type does not "
-                                                             "align." });
-            }
-            destination = T();
-            std::transform(
-                any_vec.begin(), any_vec.end(), std::back_inserter(destination),
-                [](Any& element) { return element.cast<typename T::value_type>(); });
-            return Timestamp{ entry->sequence_id, entry->stamp };
-          }
-        }
         if(!std::is_same_v<T, std::string> && any_value.isString())
         {
           destination = parseStringWithConverter(any_value.cast<std::string>());
@@ -679,41 +628,16 @@ TreeNode::getInputStampedWithDiagnostic(const std::string& key, T& destination) 
         }
         return Timestamp{ entry->sequence_id, entry->stamp };
       }
-
-      // The entry exists on the blackboard but its value is empty (for example,
-      // it was created via createEntry() without ever being set).
-      return nonstd::make_unexpected(
-          PortInputError{ PortError::BlackboardEntryEmpty,
-                          StrCat("getInput() failed because it was unable to "
-                                 "find the key [",
-                                 key, "] remapped to [", blackboard_key, "]") });
     }
 
-    // No entry on the blackboard at all: the port was wired to a key that was
-    // never populated. This is the case that callers most often want to surface
-    // as a warning, because it usually indicates a wiring mistake by the user.
-    return nonstd::make_unexpected(
-        PortInputError{ PortError::BlackboardKeyNotFound,
-                        StrCat("getInput() failed because it was unable to "
-                               "find the key [",
-                               key, "] remapped to [", blackboard_key, "]") });
+    return nonstd::make_unexpected(StrCat("getInput() failed because it was unable to "
+                                          "find the key [",
+                                          key, "] remapped to [", blackboard_key, "]"));
   }
   catch(std::exception& err)
   {
-    return nonstd::make_unexpected(PortInputError{ PortError::CastFailed, err.what() });
+    return nonstd::make_unexpected(err.what());
   }
-}
-
-template <typename T>
-inline Expected<Timestamp> TreeNode::getInputStamped(const std::string& key,
-                                                     T& destination) const
-{
-  auto res = getInputStampedWithDiagnostic<T>(key, destination);
-  if(res)
-  {
-    return res.value();
-  }
-  return nonstd::make_unexpected(std::move(res.error().message));
 }
 
 template <typename T>
@@ -767,19 +691,7 @@ inline Result TreeNode::setOutput(const std::string& key, const T& value)
   }
 
   remapped_key = stripBlackboardPointer(remapped_key);
-
-  if constexpr(is_vector<T>::value && !std::is_same_v<T, std::vector<Any>>)
-  {
-    // If the object is a vector but not a vector<Any>, convert it to vector<Any> before placing it on the blackboard.
-    auto any_vec = std::vector<Any>();
-    std::transform(value.begin(), value.end(), std::back_inserter(any_vec),
-                   [](const auto& element) { return BT::Any(element); });
-    config().blackboard->set(static_cast<std::string>(remapped_key), any_vec);
-  }
-  else
-  {
-    config().blackboard->set(static_cast<std::string>(remapped_key), value);
-  }
+  config().blackboard->set(static_cast<std::string>(remapped_key), value);
 
   return {};
 }

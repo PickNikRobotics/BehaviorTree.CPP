@@ -23,6 +23,7 @@ set(BT_TESTS
   gtest_blackboard.cpp
   gtest_coroutines.cpp
   gtest_decorator.cpp
+  gtest_duplicate_tree.cpp
   gtest_enums.cpp
   gtest_factory.cpp
   gtest_fallback.cpp
@@ -31,6 +32,7 @@ set(BT_TESTS
   gtest_parallel.cpp
   gtest_preconditions.cpp
   gtest_ports.cpp
+  gtest_input_port_callbacks.cpp
   gtest_port_type_rules.cpp
   gtest_postconditions.cpp
   gtest_match.cpp
@@ -48,6 +50,7 @@ set(BT_TESTS
   gtest_tree.cpp
   gtest_try_catch.cpp
   gtest_finally.cpp
+  gtest_halt_child.cpp
   gtest_exception_tracking.cpp
   gtest_updates.cpp
   gtest_wakeup.cpp
@@ -58,10 +61,22 @@ set(BT_TESTS
   gtest_plugin_issue953.cpp
   gtest_blackboard_thread_safety.cpp
   gtest_xml_null_subtree_id.cpp
+  gtest_xml_include_rollback.cpp
 
   script_parser_test.cpp
   test_helper.hpp
 )
+
+# Functional coverage for the real Groot2 ZMQ protocol.
+if(BTCPP_GROOT_INTERFACE AND NOT WIN32)
+  list(APPEND BT_TESTS gtest_groot2_publisher_integration.cpp)
+endif()
+
+# These stress tests are useful only with TSan instrumentation, where the
+# otherwise invisible data races and lock-order inversions are reported.
+if(BTCPP_GROOT_INTERFACE AND BTCPP_ENABLE_TSAN AND NOT WIN32)
+  list(APPEND BT_TESTS gtest_groot2_publisher_thread_safety.cpp)
+endif()
 
 if(ament_cmake_FOUND)
 
@@ -96,8 +111,20 @@ else()
 
 endif()
 
+add_test(
+    NAME cmake_subproject_version
+    COMMAND ${CMAKE_COMMAND}
+        -S ${CMAKE_CURRENT_SOURCE_DIR}/cmake/subproject_version
+        -B ${CMAKE_CURRENT_BINARY_DIR}/cmake/subproject_version
+        "-DBTCPP_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DBTCPP_EXPECTED_VERSION=${PROJECT_VERSION}"
+)
+
 target_include_directories(${BTCPP_LIBRARY}_test PRIVATE include)
 target_link_libraries(${BTCPP_LIBRARY}_test ${BTCPP_LIBRARY} bt_sample_nodes)
+if(MSVC)
+  target_compile_options(${BTCPP_LIBRARY}_test PRIVATE "/utf-8")
+endif()
 target_compile_definitions(${BTCPP_LIBRARY}_test PRIVATE BT_TEST_FOLDER="${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Ensure plugin is built before tests run, and tests can find it

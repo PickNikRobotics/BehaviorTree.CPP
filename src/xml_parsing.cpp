@@ -12,6 +12,7 @@
 
 #include "behaviortree_cpp/basic_types.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -45,15 +46,55 @@
 #include "behaviortree_cpp/xml_parsing.h"
 
 #include <filesystem>
+#include <iterator>
 #include <map>
+#include <unordered_map>
 
 #ifdef USING_ROS2
+#include "ament_index_cpp/version.h"
+#if AMENT_INDEX_CPP_VERSION_GTE(1, 13, 2)
+#include <ament_index_cpp/get_package_share_path.hpp>
+#else
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #endif
+#endif
+
+#include "schematron_template.gen.h"
 
 #include "behaviortree_cpp/blackboard.h"
 #include "behaviortree_cpp/tree_node.h"
 #include "behaviortree_cpp/utils/demangle_util.h"
+
+namespace
+{
+std::string xsdAttributeType(const BT::PortInfo& port_info)
+{
+  if(port_info.direction() == BT::PortDirection::OUTPUT)
+  {
+    return "blackboardType";
+  }
+  const auto& type_info = port_info.type();
+  if((type_info == typeid(int)) || (type_info == typeid(unsigned int)))
+  {
+    return "integerOrBlackboardType";
+  }
+  else if(type_info == typeid(double))
+  {
+    return "decimalOrBlackboardType";
+  }
+  else if(type_info == typeid(bool))
+  {
+    return "booleanOrBlackboardType";
+  }
+  else if(type_info == typeid(std::string))
+  {
+    return "stringOrBlackboardType";
+  }
+
+  return std::string();
+}
+
+}  // namespace
 
 namespace BT
 {
@@ -64,6 +105,59 @@ namespace
 auto StrEqual = [](const char* str1, const char* str2) -> bool {
   return strcmp(str1, str2) == 0;
 };
+
+// Normalized form of an included file path, so that different spellings of
+// the same file ("a.xml", "./a.xml", "dir/../a.xml") compare equal.
+std::filesystem::path IncludeKey(const std::filesystem::path& absolute_path)
+{
+  std::error_code err;
+  auto canonical = std::filesystem::weakly_canonical(absolute_path, err);
+  return err ? absolute_path.lexically_normal() : canonical;
+}
+
+void validateModelName(const std::string& name, int line_number)
+{
+  const auto line_str = std::to_string(line_number);
+  if(name.empty())
+  {
+    throw RuntimeError("Error at line ", line_str,
+                       ": Model/Node type name cannot be empty");
+  }
+  if(name == "Root" || name == "root")
+  {
+    throw RuntimeError("Error at line ", line_str,
+                       ": 'Root' is a reserved name and cannot be used as a node type");
+  }
+  if(char c = findForbiddenChar(name); c != '\0')
+  {
+    throw RuntimeError("Error at line ", line_str, ": Model name '", name,
+                       "' contains forbidden character ", formatForbiddenChar(c));
+  }
+}
+
+void validatePortName(const std::string& name, int line_number)
+{
+  const auto line_str = std::to_string(line_number);
+  if(name.empty())
+  {
+    throw RuntimeError("Error at line ", line_str, ": Port name cannot be empty");
+  }
+  if(std::isdigit(static_cast<unsigned char>(name[0])) != 0)
+  {
+    throw RuntimeError("Error at line ", line_str, ": Port name '", name,
+                       "' cannot start with a digit");
+  }
+  if(char c = findForbiddenChar(name); c != '\0')
+  {
+    throw RuntimeError("Error at line ", line_str, ": Port name '", name,
+                       "' contains forbidden character ", formatForbiddenChar(c));
+  }
+  if(IsReservedAttribute(name))
+  {
+    throw RuntimeError("Error at line ", line_str, ": Port name '", name,
+                       "' is a reserved attribute name");
+  }
+}
 
 void validateInstanceName(const std::string& name, int line_number)
 {
@@ -98,7 +192,7 @@ void validateInstanceName(const std::string& name, int line_number)
 
 struct SubtreeModel
 {
-  PortsList ports;
+  std::unordered_map<std::string, BT::PortInfo> ports;
 };
 
 void parseSubtreeModelPorts(const XMLElement* sub_node, SubtreeModel& subtree_model)
@@ -120,7 +214,7 @@ void parseSubtreeModelPorts(const XMLElement* sub_node, SubtreeModel& subtree_mo
       {
         throw RuntimeError("Missing attribute [name] in port (SubTree model)");
       }
-      ThrowIfPortNameContainsWhitespace(port_name);
+      validatePortName(port_name, port_node->GetLineNum());
       if(auto default_value = port_node->Attribute("default"))
       {
         port.setDefaultValue(default_value);
@@ -154,12 +248,44 @@ struct XMLParser::PImpl
 
   void loadDocImpl(XMLDocument* doc, bool add_includes);
 
+  // Load the document just appended to opened_documents, all or nothing.
+  // Through <include>, one call loads several documents: on failure restore
+  // the state from before the call and drop every document it opened, so none
+  // stays the "first opened document" instantiateTree() reads
+  // main_tree_to_execute from (issues #1266, #1282).
+  void loadLastDocImpl(bool add_includes)
+  {
+    const auto doc_it = std::prev(opened_documents.end());
+    auto roots_before = tree_roots;
+    auto sources_before = tree_sources;
+    auto models_before = subtree_models;
+    auto path_before = current_path;
+    const int suffix_before = suffix_count;
+    try
+    {
+      loadDocImpl(doc_it->get(), add_includes);
+    }
+    catch(...)
+    {
+      tree_roots = std::move(roots_before);
+      tree_sources = std::move(sources_before);
+      subtree_models = std::move(models_before);
+      current_path = std::move(path_before);
+      suffix_count = suffix_before;
+      opened_documents.erase(doc_it, opened_documents.end());
+      throw;
+    }
+  }
+
   std::list<std::unique_ptr<XMLDocument> > opened_documents;
   std::map<std::string, const XMLElement*> tree_roots;
+  std::unordered_map<std::string, std::string> tree_sources;
 
   const BehaviorTreeFactory* factory = nullptr;
 
   std::filesystem::path current_path;
+  // files currently being loaded through <include>, used to detect cycles
+  std::vector<std::filesystem::path> include_stack;
   std::map<std::string, SubtreeModel> subtree_models;
 
   int suffix_count = 0;
@@ -174,15 +300,12 @@ struct XMLParser::PImpl
     current_path = std::filesystem::current_path();
     opened_documents.clear();
     tree_roots.clear();
+    tree_sources.clear();
   }
 
 private:
   void loadSubtreeModel(const XMLElement* xml_root);
 };
-
-#if defined(__linux) || defined(__linux__)
-#pragma GCC diagnostic pop
-#endif
 
 XMLParser::XMLParser(const BehaviorTreeFactory& factory) : _p(new PImpl(factory))
 {}
@@ -207,8 +330,9 @@ void XMLParser::loadFromFile(const std::filesystem::path& filepath, bool add_inc
   doc->LoadFile(filepath.string().c_str());
 
   _p->current_path = std::filesystem::absolute(filepath.parent_path());
+  _p->include_stack = { IncludeKey(std::filesystem::absolute(filepath)) };
 
-  _p->loadDocImpl(doc, add_includes);
+  _p->loadLastDocImpl(add_includes);
 }
 
 void XMLParser::loadFromText(const std::string& xml_text, bool add_includes)
@@ -218,7 +342,8 @@ void XMLParser::loadFromText(const std::string& xml_text, bool add_includes)
   XMLDocument* doc = _p->opened_documents.back().get();
   doc->Parse(xml_text.c_str(), xml_text.size());
 
-  _p->loadDocImpl(doc, add_includes);
+  _p->include_stack.clear();
+  _p->loadLastDocImpl(add_includes);
 }
 
 std::vector<std::string> XMLParser::registeredBehaviorTrees() const
@@ -310,8 +435,14 @@ void XMLParser::PImpl::loadDocImpl(XMLDocument* doc, bool add_includes)
       {
         std::string ros_pkg_path;  // NOLINT(misc-const-correctness)
 #if defined USING_ROS2
+#if AMENT_INDEX_CPP_VERSION_GTE(1, 13, 2)
+        std::filesystem::path pkg_share_dir =
+            ament_index_cpp::get_package_share_path(ros_pkg_relative_path);
+        ros_pkg_path = pkg_share_dir.string();
+#else
         ros_pkg_path =
             ament_index_cpp::get_package_share_directory(ros_pkg_relative_path);
+#endif
 #else
         throw RuntimeError("Using attribute [ros_pkg] in <include>, but this library was "
                            "compiled without ROS support. Recompile the BehaviorTree.CPP "
@@ -326,6 +457,16 @@ void XMLParser::PImpl::loadDocImpl(XMLDocument* doc, bool add_includes)
       file_path = current_path / file_path;
     }
 
+    // A file that includes itself, directly or through other files, would
+    // otherwise recurse until the stack overflows.
+    auto include_key = IncludeKey(file_path);
+    if(std::find(include_stack.begin(), include_stack.end(), include_key) !=
+       include_stack.end())
+    {
+      throw RuntimeError("Cyclic <include> detected: the file [", include_key.string(),
+                         "] includes itself, directly or through other files");
+    }
+
     opened_documents.push_back(std::make_unique<XMLDocument>());
     XMLDocument* next_doc = opened_documents.back().get();
 
@@ -333,8 +474,11 @@ void XMLParser::PImpl::loadDocImpl(XMLDocument* doc, bool add_includes)
     const auto previous_path = current_path;
     current_path = std::filesystem::absolute(file_path.parent_path());
 
+    include_stack.push_back(std::move(include_key));
     next_doc->LoadFile(file_path.string().c_str());
+    // no rollback here: the top-level load call undoes the whole load
     loadDocImpl(next_doc, add_includes);
+    include_stack.pop_back();
 
     // reset current path to the previous value
     current_path = previous_path;
@@ -357,6 +501,9 @@ void XMLParser::PImpl::loadDocImpl(XMLDocument* doc, bool add_includes)
   loadSubtreeModel(xml_root);
 
   // Register each BehaviorTree within the XML
+  const std::string source =
+      include_stack.empty() ? "<inline XML>" : include_stack.back().string();
+  std::unordered_set<std::string> ids_in_document;
   for(auto bt_node = xml_root->FirstChildElement("BehaviorTree"); bt_node != nullptr;
       bt_node = bt_node->NextSiblingElement("BehaviorTree"))
   {
@@ -370,7 +517,20 @@ void XMLParser::PImpl::loadDocImpl(XMLDocument* doc, bool add_includes)
       tree_name = "BehaviorTree_" + std::to_string(suffix_count++);
     }
 
+    // An ID that is already registered is replaced by the new definition.
+    // Warn when the previous one came from another source, or from this same
+    // document; reloading a file, or including it twice, stays silent.
+    const auto previous = tree_sources.find(tree_name);
+    const bool repeated_in_document = !ids_in_document.insert(tree_name).second;
+    if(repeated_in_document ||
+       (previous != tree_sources.end() && previous->second != source))
+    {
+      std::cout << "Warning: BehaviorTree ID [" << tree_name << "] in [" << source
+                << "] replaces the one previously registered from ["
+                << (repeated_in_document ? source : previous->second) << "]" << std::endl;
+    }
     tree_roots[tree_name] = bt_node;
+    tree_sources[tree_name] = source;
   }
 }
 
@@ -484,6 +644,11 @@ void VerifyXML(const std::string& xml_text,
       {
         ThrowError(line_number, "The tag <BehaviorTree> must have the attribute [ID]");
       }
+      // Validate BehaviorTree ID as a model name
+      if(!ID.empty())
+      {
+        validateModelName(ID, line_number);
+      }
       if(registered_nodes.count(ID) != 0)
       {
         ThrowError(line_number, "The attribute [ID] of tag <BehaviorTree> must not use "
@@ -502,6 +667,8 @@ void VerifyXML(const std::string& xml_text,
         ThrowError(line_number,
                    "<SubTree> with ID '" + ID + "' should not have any child");
       }
+      // Validate SubTree ID as a model name
+      validateModelName(ID, line_number);
       if(registered_nodes.count(ID) != 0)
       {
         ThrowError(line_number, "The attribute [ID] of tag <SubTree> must not use the "
@@ -512,6 +679,8 @@ void VerifyXML(const std::string& xml_text,
     {
       // use ID for builtin node types, otherwise use the element name
       const auto lookup_name = is_builtin ? ID : name;
+      // Validate the resolved node type name for both compact and explicit forms.
+      validateModelName(lookup_name, line_number);
       const auto search = registered_nodes.find(lookup_name);
       const bool found = (search != registered_nodes.end());
       if(!found)
@@ -559,7 +728,8 @@ void VerifyXML(const std::string& xml_text,
             if(child_name == "Action" || child_name == "Condition" ||
                child_name == "Control" || child_name == "Decorator")
             {
-              if(const char* child_id = child->Attribute("ID"))
+              const char* child_id = child->Attribute("ID");
+              if(child_id != nullptr && child_id[0] != '\0')
               {
                 child_name = child_id;
               }
@@ -571,10 +741,11 @@ void VerifyXML(const std::string& xml_text,
                          std::string("Unknown node type: ") + child_name);
             }
             const auto child_type = child_search->second;
+            // Only the asynchronous CONTROL nodes can be detected here: the
+            // manifest does not record whether an ACTION is asynchronous, so
+            // async leaf actions are not caught.
             if(child_type == NodeType::CONTROL &&
-               ((child_name == "ThreadedAction") ||
-                (child_name == "StatefulActionNode") ||
-                (child_name == "CoroActionNode") || (child_name == "AsyncSequence")))
+               ((child_name == "AsyncSequence") || (child_name == "AsyncFallback")))
             {
               ++async_count;
               if(async_count > 1)
@@ -619,6 +790,10 @@ Tree XMLParser::instantiateTree(const Blackboard::Ptr& root_blackboard,
   // or the one in the FIRST document opened
   if(main_tree_ID.empty())
   {
+    if(_p->opened_documents.empty())
+    {
+      throw RuntimeError("XMLParser::instantiateTree: no XML document was loaded");
+    }
     XMLElement* first_xml_root = _p->opened_documents.front()->RootElement();
 
     if(auto main_tree_attribute = first_xml_root->Attribute("main_tree_to_execute"))
@@ -719,21 +894,17 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
       att = att->Next())
   {
     const std::string port_name = att->Name();
-    std::string port_value = att->Value();
+    const std::string port_value = att->Value();
     if(IsAllowedPortName(port_name))
     {
-      if(port_value == "{=}")
-      {
-        port_value = StrCat("{", port_name, "}");
-      }
       if(manifest != nullptr)
       {
         auto port_model_it = manifest->ports.find(port_name);
         if(port_model_it == manifest->ports.end())
         {
-          throw RuntimeError(StrCat("A port with name [", port_name,
-                                    "] is found in the XML (", type_ID, ", line ",
-                                    std::to_string(element->GetLineNum()),
+          throw RuntimeError(StrCat("a port with name [", port_name,
+                                    "] is found in the XML (<", element->Name(),
+                                    ">, line ", std::to_string(att->GetLineNum()),
                                     ") but not in the providedPorts() of its "
                                     "registered node type."));
         }
@@ -751,7 +922,7 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
             {
               port_model.converter()(port_value);
             }
-            catch(std::exception& ex)
+            catch(const std::exception&)
             {
               auto msg = StrCat("The port with name \"", port_name, "\" and value \"",
                                 port_value, "\" can not be converted to ",
@@ -766,17 +937,30 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
     }
     else if(!IsReservedAttribute(port_name))
     {
+      // The name may still match a declared port. validatePortName only rejects
+      // a leading digit, so a SubTree model can declare
+      // <input_port name="_myPort"/>, a name IsAllowedPortName refuses and no
+      // C++ InputPort() can create. Falling through to other_attributes would
+      // drop the remapping without a word and leave the node on its declared
+      // default, so report it instead.
+      bool is_declared_port = manifest != nullptr && manifest->ports.count(port_name) > 0;
+      if(!is_declared_port && node_type == NodeType::SUBTREE)
+      {
+        auto model_it = subtree_models.find(type_ID);
+        is_declared_port = model_it != subtree_models.end() &&
+                           model_it->second.ports.count(port_name) > 0;
+      }
+      if(is_declared_port)
+      {
+        const std::string reason = " and is declared, but the name cannot be used"
+                                   " as a port. A port name must begin with an"
+                                   " alphabetic character. Rename the port, for"
+                                   " example [_my_port] to [my_port].";
+        throw RuntimeError(StrCat("A port with name [", port_name,
+                                  "] is found in the XML (", type_ID, ", line ",
+                                  std::to_string(element->GetLineNum()), ")", reason));
+      }
       other_attributes[port_name] = port_value;
-    }
-  }
-
-  bool do_autoremap = false;
-  if(node_type == NodeType::SUBTREE)
-  {
-    const XMLAttribute* auto_remap_ptr = element->FindAttribute("_autoremap");
-    if(auto_remap_ptr != nullptr)
-    {
-      do_autoremap = convertFromString<bool>(auto_remap_ptr->Value());
     }
   }
 
@@ -785,7 +969,6 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
   config.path = prefix_path + instance_name;
   config.uid = output_tree.getUID();
   config.manifest = manifest;
-  config.auto_remapped = do_autoremap;
 
   if(type_ID == instance_name)
   {
@@ -817,59 +1000,7 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
 
   if(node_type == NodeType::SUBTREE)
   {
-    // check if this subtree has a model. If it does,
-    // we want to check if all the mandatory ports were remapped and
-    // add default ones, if necessary.
-    auto subtree_model_it = subtree_models.find(type_ID);
-    if(subtree_model_it != subtree_models.end())
-    {
-      const PortsList& subtree_model_ports = subtree_model_it->second.ports;
-      // check if:
-      // - remapping contains mandatory ports
-      // - if any of these has default value
-      for(const auto& [port_name, port_info] : subtree_model_ports)
-      {
-        auto it = port_remap.find(port_name);
-        // don't override existing remapping
-        if(it == port_remap.end() && !do_autoremap)
-        {
-          // remapping is not explicitly defined in the XML: use the model
-          if(port_info.defaultValue().empty())
-          {
-            auto msg = StrCat("In the <TreeNodesModel> the <Subtree ID=\"", type_ID,
-                              "\"> is defining a mandatory port called [", port_name,
-                              "], but you are not remapping it");
-            throw RuntimeError(msg);
-          }
-          port_remap.insert({ port_name, port_info.defaultValueString() });
-        }
-      }
-    }
-    // populate the node config
-    for(const auto& [port_name, port_value] : port_remap)
-    {
-      auto direction = PortDirection::INPUT;
-      if(subtree_model_it != subtree_models.end())
-      {
-        const PortsList& subtree_model_ports = subtree_model_it->second.ports;
-        if(const auto& it = subtree_model_ports.find(port_name);
-           it != subtree_model_ports.end())
-        {
-          direction = it->second.direction();
-        }
-      }
-
-      // Include the ports in the node config
-      if(direction == PortDirection::INPUT || direction == PortDirection::INOUT)
-      {
-        config.input_ports[port_name] = port_value;
-      }
-      if(direction == PortDirection::OUTPUT || direction == PortDirection::INOUT)
-      {
-        config.output_ports[port_name] = port_value;
-      }
-    }
-
+    config.input_ports = port_remap;
     new_node =
         factory->instantiateTreeNode(instance_name, toStr(NodeType::SUBTREE), config);
     // If a substitution rule replaced the SubTree with a different node
@@ -941,15 +1072,8 @@ TreeNode::Ptr XMLParser::PImpl::createNodeFromXML(const XMLElement* element,
 
           // special case related to convertFromString
           bool const string_input = (prev_info->type() == typeid(std::string));
-          // special case related to unwrapping vector<Any> -> vector<T> objects.
-          bool const vec_any_input = (prev_info->type() == typeid(std::vector<Any>));
-          // special case related to wrapping vector<T> -> vector<Any> objects.
-          auto prev_type_demangled = demangle(prev_info->type());
-          bool previous_is_vector = BT::isVector(prev_type_demangled);
-          bool new_is_vector_any = port_info.type() == typeid(std::vector<Any>);
 
-          if(port_type_mismatch && !string_input && !vec_any_input &&
-             !(previous_is_vector && new_is_vector_any))
+          if(port_type_mismatch && !string_input)
           {
             blackboard->debugMessage();
 
@@ -1054,8 +1178,7 @@ void BT::XMLParser::PImpl::recursivelyCreateSubtree(
                          "). The XML is too deeply nested.");
     }
     // create the node
-    TreeNode::Ptr node =
-        createNodeFromXML(element, blackboard, parent_node, prefix, output_tree);
+    auto node = createNodeFromXML(element, blackboard, parent_node, prefix, output_tree);
     subtree->nodes.push_back(node);
 
     // common case: iterate through all children
@@ -1069,33 +1192,94 @@ void BT::XMLParser::PImpl::recursivelyCreateSubtree(
     }
     else  // special case: SubTreeNode
     {
-      const std::string subtree_ID = element->Attribute("ID");
-      TreeNode::ConstPtr const_node = node;
-
       auto new_bb = Blackboard::create(blackboard);
       // Inherit polymorphic cast registry from factory (Issue #943)
       new_bb->setPolymorphicCastRegistry(factory->polymorphicCastRegistryPtr());
-      const bool do_autoremap = const_node->config().auto_remapped;
-      new_bb->enableAutoRemapping(do_autoremap);
+      const std::string subtree_ID = element->Attribute("ID");
+      std::unordered_map<std::string, std::string> subtree_remapping;
+      bool do_autoremap = false;
 
-      // Populate the subtree's blackboard with it's port values.
-      PortsRemapping subtree_remapping = const_node->config().input_ports;
-      const PortsRemapping& output_ports = const_node->config().output_ports;
-      subtree_remapping.insert(output_ports.begin(), output_ports.end());
-      for(const auto& [port_name, port_value] : subtree_remapping)
+      for(auto attr = element->FirstAttribute(); attr != nullptr; attr = attr->Next())
       {
-        if(TreeNode::isBlackboardPointer(port_value))
+        const std::string attr_name = attr->Name();
+        std::string attr_value = attr->Value();
+        if(attr_value == "{=}")
+        {
+          attr_value = StrCat("{", attr_name, "}");
+        }
+
+        if(attr_name == "_autoremap")
+        {
+          do_autoremap = convertFromString<bool>(attr_value);
+          new_bb->enableAutoRemapping(do_autoremap);
+          continue;
+        }
+        if(!IsAllowedPortName(attr->Name()))
+        {
+          continue;
+        }
+        subtree_remapping.insert({ attr_name, attr_value });
+      }
+      // check if this subtree has a model. If it does,
+      // we want to check if all the mandatory ports were remapped and
+      // add default ones, if necessary
+      auto subtree_model_it = subtree_models.find(subtree_ID);
+      if(subtree_model_it != subtree_models.end())
+      {
+        const auto& subtree_model_ports = subtree_model_it->second.ports;
+        // check if:
+        // - remapping contains mondatory ports
+        // - if any of these has default value
+        for(const auto& [port_name, port_info] : subtree_model_ports)
+        {
+          auto it = subtree_remapping.find(port_name);
+          const auto& default_value = port_info.defaultValueString();
+          // _autoremap shares the port with the parent key of the same name; if
+          // that key doesn't exist (yet), an input port gets its literal default
+          // (#1271). NOTE: checked at creation time, so a parent key created
+          // later (e.g. by a Script) is shadowed by the default.
+          if(it == subtree_remapping.end() && do_autoremap &&
+             port_info.direction() == PortDirection::INPUT && !default_value.empty() &&
+             !TreeNode::isBlackboardPointer(default_value) &&
+             !new_bb->getEntry(port_name))
+          {
+            subtree_remapping.insert({ port_name, default_value });
+          }
+          // don't override existing remapping
+          if(it == subtree_remapping.end() && !do_autoremap)
+          {
+            // remapping is not explicitly defined in the XML: use the model
+            if(port_info.defaultValue().empty())
+            {
+              auto msg = StrCat("In the <TreeNodesModel> the <Subtree ID=\"", subtree_ID,
+                                "\"> is defining a mandatory port called [", port_name,
+                                "], but you are not remapping it");
+              throw RuntimeError(msg);
+            }
+            else
+            {
+              subtree_remapping.insert({ port_name, port_info.defaultValueString() });
+            }
+          }
+        }
+      }
+
+      for(const auto& [attr_name, attr_value] : subtree_remapping)
+      {
+        if(TreeNode::isBlackboardPointer(attr_value))
         {
           // do remapping
-          const StringView pointer_name = TreeNode::stripBlackboardPointer(port_value);
-          new_bb->addSubtreeRemapping(port_name, pointer_name);
+          const StringView port_name = TreeNode::stripBlackboardPointer(attr_value);
+          new_bb->addSubtreeRemapping(attr_name, port_name);
         }
         else
         {
-          // constant string: just set that constant value into the BB
+          // constant string: just set that constant value into the BB.
+          // It must stay a string, so that each port converts it to its own type
+          // (#1246); Script arithmetic converts numeric strings when needed.
           // IMPORTANT: this must not be autoremapped!!!
           new_bb->enableAutoRemapping(false);
-          new_bb->set(port_name, static_cast<std::string>(port_value));
+          new_bb->set(attr_name, static_cast<std::string>(attr_value));
           new_bb->enableAutoRemapping(do_autoremap);
         }
       }
@@ -1114,9 +1298,20 @@ void BT::XMLParser::PImpl::recursivelyCreateSubtree(
         subtree_path += subtree_ID + "::" + std::to_string(node->UID());
       }
 
-      // Upstream throws here when two SubTrees share a path (Groot2 issue #56). The fork
-      // keeps its 4.7.2 behavior and accepts them, because the MoveIt Pro editor writes
-      // name=ID on every SubTree (PickNikRobotics/moveit_pro#23867).
+      // Check if the path already exists - duplicate paths cause issues in Groot2
+      // and TreeObserver (see Groot2 issue #56)
+      for(const auto& sub : output_tree.subtrees)
+      {
+        if(sub->instance_name == subtree_path)
+        {
+          throw RuntimeError("Duplicate SubTree path detected: '", subtree_path,
+                             "'. SubTree nodes in the same tree cannot share a 'name' "
+                             "attribute, even under different parent nodes. "
+                             "Please use unique names or omit the 'name' attribute "
+                             "to auto-generate unique paths.");
+        }
+      }
+
       recursivelyCreateSubtree(subtree_ID,
                                subtree_path,        // name
                                subtree_path + "/",  //prefix
@@ -1175,8 +1370,24 @@ void addNodeModelToXML(const TreeNodeManifest& model, XMLDocument& doc,
   XMLElement* element = doc.NewElement(toStr(model.type).c_str());
   element->SetAttribute("ID", model.registration_ID.c_str());
 
-  for(const auto& [port_name, port_info] : model.ports)
+  // PortsList is unordered: sort by direction, then by name, so that the
+  // output (and the order shown in Groot2) is deterministic.
+  std::vector<const PortsList::value_type*> sorted_ports;
+  sorted_ports.reserve(model.ports.size());
+  for(const auto& port : model.ports)
   {
+    sorted_ports.push_back(&port);
+  }
+  std::sort(sorted_ports.begin(), sorted_ports.end(),
+            [](const auto* lhs, const auto* rhs) {
+              const auto lhs_dir = lhs->second.direction();
+              const auto rhs_dir = rhs->second.direction();
+              return lhs_dir != rhs_dir ? lhs_dir < rhs_dir : lhs->first < rhs->first;
+            });
+
+  for(const auto* port : sorted_ports)
+  {
+    const auto& [port_name, port_info] = *port;
     XMLElement* port_element = nullptr;
     switch(port_info.direction())
     {
@@ -1230,12 +1441,18 @@ void addTreeToXML(const Tree& tree, XMLDocument& doc, XMLElement* rootXML,
 {
   std::function<void(const TreeNode&, XMLElement*)> addNode;
   addNode = [&](const TreeNode& node, XMLElement* parent_elem) {
-    XMLElement* elem = nullptr;
+    XMLElement* elem = doc.NewElement(node.registrationName().c_str());
 
     if(const auto* subtree = dynamic_cast<const SubTreeNode*>(&node))
     {
-      elem = doc.NewElement(node.registrationName().c_str());
       elem->SetAttribute("ID", subtree->subtreeID().c_str());
+      // Without [name], the parser uses the ID as instance name and generates a
+      // unique path. Write [name] only when it differs from the ID: writing it
+      // always would make SubTrees with the same ID collide when reloaded.
+      if(node.name() != subtree->subtreeID())
+      {
+        elem->SetAttribute("name", node.name().c_str());
+      }
       if(add_metadata)
       {
         elem->SetAttribute("_fullpath", subtree->config().path.c_str());
@@ -1243,12 +1460,6 @@ void addTreeToXML(const Tree& tree, XMLDocument& doc, XMLElement* rootXML,
     }
     else
     {
-      // Fork divergence: write <Action ID="..."> rather than an element named after
-      // the node type, so node type names need not be valid XML element names.
-      // "Undefined" is not a tag the parser knows; <Action ID> loads such nodes.
-      const NodeType type = node.type();
-      elem = doc.NewElement(type == NodeType::UNDEFINED ? "Action" : toStr(type).c_str());
-      elem->SetAttribute("ID", node.registrationName().c_str());
       elem->SetAttribute("name", node.name().c_str());
     }
 
@@ -1325,6 +1536,14 @@ void addTreeToXML(const Tree& tree, XMLDocument& doc, XMLElement* rootXML,
     addNodeModelToXML(*model, doc, model_root);
   }
 }
+
+// "major.minor" of this library, written in the [BTCPP_version] attribute of <root>.
+// It is informative only (e.g. for Groot2): the parser ignores it.
+std::string libraryMajorMinorVersion()
+{
+  const std::string version = LibraryVersionString();
+  return version.substr(0, version.rfind('.'));
+}
 }  // namespace
 
 std::string writeTreeNodesModelXML(const BehaviorTreeFactory& factory,
@@ -1334,6 +1553,7 @@ std::string writeTreeNodesModelXML(const BehaviorTreeFactory& factory,
 
   XMLElement* rootXML = doc.NewElement("root");
   rootXML->SetAttribute("BTCPP_format", "4");
+  rootXML->SetAttribute("BTCPP_version", libraryMajorMinorVersion().c_str());
   doc.InsertFirstChild(rootXML);
 
   XMLElement* model_root = doc.NewElement("TreeNodesModel");
@@ -1359,13 +1579,354 @@ std::string writeTreeNodesModelXML(const BehaviorTreeFactory& factory,
   return std::string(printer.CStr(), size_t(printer.CStrSize() - 1));
 }
 
-std::string writeTreeXSD(const BehaviorTreeFactory& /*factory*/)
+std::string writeTreeXSD(const BehaviorTreeFactory& factory)
 {
-  // Fork divergence: an XSD can only describe node types used as element names,
-  // and node type names in this fork need not be valid XML element names. The
-  // symbol stays for ABI compatibility.
-  throw RuntimeError("writeTreeXSD is not supported in behaviortree_cpp_picknik: node "
-                     "type names need not be valid XML element names");
+  return writeTreeXSD(factory, false);
+}
+
+std::string writeTreeXSD(const BehaviorTreeFactory& factory, bool generic)
+{
+  // There are 2 forms of representation for a node:
+  // compact: <Sequence .../>  and explicit: <Control ID="Sequence" ... />
+  // Only the compact form is supported because the explicit form doesn't
+  // make sense with XSD since we would need to allow any attribute.
+  // Prepare the data
+
+  const auto& builtin_set = factory.builtinNodes();
+  std::map<std::string, const TreeNodeManifest*> ordered_models;
+  for(const auto& [registration_id, model] : factory.manifests())
+  {
+    if(!generic || builtin_set.count(registration_id) != 0)
+      ordered_models.insert({ registration_id, &model });
+  }
+
+  XMLDocument doc;
+
+  // Add the XML declaration
+  XMLDeclaration* declaration = doc.NewDeclaration("xml version=\"1.0\" "
+                                                   "encoding=\"UTF-8\"");
+  doc.InsertFirstChild(declaration);
+
+  // Create the root element with namespace and attributes
+  // To validate a BT XML file with `schema.xsd` in the same directory:
+  // <root BTCPP_format="4" main_tree_to_execute="MainTree"
+  //   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  //   xsi:noNamespaceSchemaLocation="schema.xsd">
+  XMLElement* schema_element = doc.NewElement("xs:schema");
+  schema_element->SetAttribute("xmlns:xs", "http://www.w3.org/2001/XMLSchema");
+  schema_element->SetAttribute("elementFormDefault", "qualified");
+  doc.InsertEndChild(schema_element);
+
+  auto parse_and_insert = [&doc](XMLElement* parent_elem, const char* str) {
+    XMLDocument tmp_doc;
+    tmp_doc.Parse(str);
+    if(tmp_doc.Error())
+    {
+      std::cerr << "Internal error parsing existing XML: " << tmp_doc.ErrorStr()
+                << std::endl;
+      return;
+    }
+    for(auto child = tmp_doc.FirstChildElement(); child != nullptr;
+        child = child->NextSiblingElement())
+    {
+      parent_elem->InsertEndChild(child->DeepClone(&doc));
+    }
+  };
+
+  // Common elements.
+  XMLComment* comment = doc.NewComment("Define the common elements");
+  schema_element->InsertEndChild(comment);
+
+  // TODO: add <xs:whiteSpace value="preserve"/> for `inputPortType` and `outputPortType`.
+  parse_and_insert(schema_element, R"(
+    <xs:simpleType name="blackboardType">
+        <xs:restriction base="xs:string">
+            <xs:pattern value="\{.*\}"/>
+        </xs:restriction>
+    </xs:simpleType>
+    <xs:simpleType name="booleanOrBlackboardType">
+      <xs:union memberTypes="xs:boolean blackboardType"/>
+    </xs:simpleType>
+    <xs:simpleType name="integerOrBlackboardType">
+      <xs:union memberTypes="xs:integer blackboardType"/>
+    </xs:simpleType>
+    <xs:simpleType name="decimalOrBlackboardType">
+      <xs:union memberTypes="xs:decimal blackboardType"/>
+    </xs:simpleType>
+    <xs:simpleType name="stringOrBlackboardType">
+      <xs:union memberTypes="xs:string blackboardType"/>
+    </xs:simpleType>
+    <xs:simpleType name="descriptionType">
+        <xs:restriction base="xs:string">
+          <xs:whiteSpace value="preserve"/>
+        </xs:restriction>
+    </xs:simpleType>
+    <xs:complexType name="inputPortType">
+      <xs:simpleContent>
+        <xs:extension base="xs:string">
+          <xs:attribute name="name" type="xs:string" use="required"/>
+          <xs:attribute name="type" type="xs:string" use="optional"/>
+          <xs:attribute name="default" type="xs:string" use="optional"/>
+        </xs:extension>
+      </xs:simpleContent>
+    </xs:complexType>
+    <xs:complexType name="outputPortType">
+      <xs:simpleContent>
+        <xs:extension base="xs:string">
+          <xs:attribute name="name" type="xs:string" use="required"/>
+          <xs:attribute name="type" type="xs:string" use="optional"/>
+        </xs:extension>
+      </xs:simpleContent>
+    </xs:complexType>
+    <xs:complexType name="inoutPortType">
+      <xs:simpleContent>
+        <xs:extension base="xs:string">
+          <xs:attribute name="name" type="xs:string" use="required"/>
+          <xs:attribute name="type" type="xs:string" use="optional"/>
+          <xs:attribute name="default" type="xs:string" use="optional"/>
+        </xs:extension>
+      </xs:simpleContent>
+    </xs:complexType>
+    <xs:attributeGroup name="preconditionAttributeGroup">
+      <xs:attribute name="_failureIf" type="xs:string" use="optional"/>
+      <xs:attribute name="_onlyIf" type="xs:string" use="optional"/>
+      <xs:attribute name="_onStart" type="xs:string" use="optional"/>
+      <xs:attribute name="_skipIf" type="xs:string" use="optional"/>
+      <xs:attribute name="_successIf" type="xs:string" use="optional"/>
+      <xs:attribute name="_while" type="xs:string" use="optional"/>
+    </xs:attributeGroup>
+    <xs:attributeGroup name="postconditionAttributeGroup">
+      <xs:attribute name="_onSuccess" type="xs:string" use="optional"/>
+      <xs:attribute name="_onFailure" type="xs:string" use="optional"/>
+      <xs:attribute name="_post" type="xs:string" use="optional"/>
+      <xs:attribute name="_onHalted" type="xs:string" use="optional"/>
+    </xs:attributeGroup>)");
+
+  // Common attributes
+  // Note that we do not add the `ID` attribute because we do not
+  // support the explicit notation (e.g. <Action ID="Saysomething">).
+  // Cf. https://www.behaviortree.dev/docs/learn-the-basics/xml_format/#compact-vs-explicit-representation
+  // There is no way to check attribute validity with the explicit notation with XSD.
+  // The `ID` attribute for `<SubTree>` is handled separately.
+  parse_and_insert(schema_element, R"(
+    <xs:attributeGroup name="commonAttributeGroup">
+      <xs:attribute name="name" type="xs:string" use="optional"/>
+      <xs:attributeGroup ref="preconditionAttributeGroup"/>
+      <xs:attributeGroup ref="postconditionAttributeGroup"/>
+    </xs:attributeGroup>)");
+
+  // Basic node types
+  parse_and_insert(schema_element, R"(
+    <xs:complexType name="treeNodesModelNodeType">
+      <xs:sequence>
+        <xs:choice minOccurs="0" maxOccurs="unbounded">
+          <xs:element name="input_port" type="inputPortType"/>
+          <xs:element name="output_port" type="outputPortType"/>
+          <xs:element name="inout_port" type="inoutPortType"/>
+        </xs:choice>
+        <xs:element name="description" type="descriptionType" minOccurs="0" maxOccurs="1"/>
+      </xs:sequence>
+      <xs:attribute name="ID" type="xs:string" use="required"/>
+    </xs:complexType>
+    <xs:group name="treeNodesModelNodeGroup">
+      <xs:choice>
+        <xs:element name="Action" type="treeNodesModelNodeType"/>
+        <xs:element name="Condition" type="treeNodesModelNodeType"/>
+        <xs:element name="Control" type="treeNodesModelNodeType"/>
+        <xs:element name="Decorator" type="treeNodesModelNodeType"/>
+      </xs:choice>
+    </xs:group>
+    )");
+
+  // `root` element
+  const auto root_element_xsd = R"(
+    <xs:element name="root">
+      <xs:complexType>
+        <xs:sequence>
+          <xs:choice minOccurs="0" maxOccurs="unbounded">
+            <xs:element ref="include"/>
+            <xs:element ref="BehaviorTree"/>
+          </xs:choice>
+          <xs:element ref="TreeNodesModel" minOccurs="0" maxOccurs="1"/>
+        </xs:sequence>
+        <xs:attribute name="BTCPP_format" type="xs:string" use="required"/>
+        <xs:attribute name="main_tree_to_execute" type="xs:string" use="optional"/>
+        <xs:attribute name="BTCPP_version" type="xs:string" use="optional"/>
+      </xs:complexType>
+    </xs:element>
+  )";
+  parse_and_insert(schema_element, root_element_xsd);
+
+  // Group definition for a single node of any of the existing node types.
+  XMLElement* one_node_group = doc.NewElement("xs:group");
+  {
+    one_node_group->SetAttribute("name", "oneNodeGroup");
+    if(generic)
+    {
+      // Generic: accept any element; lax processing validates known built-ins
+      // via the top-level xs:element declarations emitted at the end of this function.
+      parse_and_insert(one_node_group, "<xs:choice>"
+                                       "<xs:any namespace=\"##any\" "
+                                       "processContents=\"lax\"/>"
+                                       "</xs:choice>");
+    }
+    else
+    {
+      std::ostringstream xsd;
+      xsd << "<xs:choice>";
+      for(const auto& [registration_id, model] : ordered_models)
+      {
+        xsd << "<xs:element name=\"" << registration_id << "\" type=\"" << registration_id
+            << "Type\"/>";
+      }
+      xsd << "</xs:choice>";
+      parse_and_insert(one_node_group, xsd.str().c_str());
+    }
+    schema_element->InsertEndChild(one_node_group);
+  }
+
+  // `include` element
+  parse_and_insert(schema_element, R"(
+    <xs:element name="include">
+      <xs:complexType>
+        <xs:attribute name="path" type="xs:string" use="required"/>
+        <xs:attribute name="ros_pkg" type="xs:string" use="optional"/>
+      </xs:complexType>
+    </xs:element>
+  )");
+
+  // `BehaviorTree` element
+  parse_and_insert(schema_element, R"(
+  <xs:element name="BehaviorTree">
+    <xs:complexType>
+      <xs:group ref="oneNodeGroup"/>
+      <xs:attribute name="ID" type="xs:string" use="required"/>
+    </xs:complexType>
+  </xs:element>
+  )");
+
+  // `TreeNodesModel` element
+  parse_and_insert(schema_element, R"(
+    <xs:element name="TreeNodesModel">
+      <xs:complexType>
+          <xs:group ref="treeNodesModelNodeGroup" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:complexType>
+    </xs:element>
+  )");
+
+  // Definitions for all node types.
+  for(const auto& [registration_id, model] : ordered_models)
+  {
+    XMLElement* type = doc.NewElement("xs:complexType");
+    type->SetAttribute("name", (model->registration_ID + "Type").c_str());
+    if((model->type == NodeType::ACTION) || (model->type == NodeType::CONDITION) ||
+       (model->type == NodeType::SUBTREE))
+    {
+      /* No children, nothing to add. */
+    }
+    else if(model->type == NodeType::DECORATOR)
+    {
+      /* One child. */
+      // <xs:group ref="oneNodeGroup" minOccurs="1" maxOccurs="1"/>
+      XMLElement* group = doc.NewElement("xs:group");
+      group->SetAttribute("ref", "oneNodeGroup");
+      group->SetAttribute("minOccurs", "1");
+      group->SetAttribute("maxOccurs", "1");
+      type->InsertEndChild(group);
+    }
+    else
+    {
+      /* NodeType::CONTROL. */
+      // TODO: check the code, the doc says 1..N but why not 0..N?
+      // <xs:group ref="oneNodeGroup" minOccurs="0" maxOccurs="unbounded"/>
+      XMLElement* group = doc.NewElement("xs:group");
+      group->SetAttribute("ref", "oneNodeGroup");
+      group->SetAttribute("minOccurs", "0");
+      group->SetAttribute("maxOccurs", "unbounded");
+      type->InsertEndChild(group);
+    }
+    XMLElement* common_attr_group = doc.NewElement("xs:attributeGroup");
+    common_attr_group->SetAttribute("ref", "commonAttributeGroup");
+    type->InsertEndChild(common_attr_group);
+    std::map<std::string, const BT::PortInfo*> ordered_ports;
+    for(const auto& [port_name, port_info] : model->ports)
+      ordered_ports.insert({ port_name, &port_info });
+    for(const auto& [port_name, port_info_ptr] : ordered_ports)
+    {
+      const auto& port_info = *port_info_ptr;
+      XMLElement* attr = doc.NewElement("xs:attribute");
+      attr->SetAttribute("name", port_name.c_str());
+      const auto xsd_attribute_type = xsdAttributeType(port_info);
+      if(!xsd_attribute_type.empty())
+      {
+        attr->SetAttribute("type", xsd_attribute_type.c_str());
+      }
+      if(!port_info.defaultValue().empty())
+      {
+        attr->SetAttribute("default", port_info.defaultValueString().c_str());
+      }
+      else
+      {
+        attr->SetAttribute("use", "required");
+      }
+      type->InsertEndChild(attr);
+    }
+    if(model->registration_ID == "SubTree")
+    {
+      parse_and_insert(type, R"(
+        <xs:attribute name="ID" type="xs:string" use="required"/>
+        <xs:anyAttribute processContents="skip"/>
+      )");
+    }
+    schema_element->InsertEndChild(type);
+  }
+
+  // Generic mode: emit top-level xs:element declarations so that
+  // processContents="lax" in oneNodeGroup can resolve and validate
+  // known built-in node elements by name.
+  if(generic)
+  {
+    for(const auto& [registration_id, model] : ordered_models)
+    {
+      XMLElement* elem = doc.NewElement("xs:element");
+      elem->SetAttribute("name", registration_id.c_str());
+      elem->SetAttribute("type", (registration_id + "Type").c_str());
+      schema_element->InsertEndChild(elem);
+    }
+  }
+
+  XMLPrinter printer;
+  doc.Print(&printer);
+  return std::string(printer.CStr(), size_t(printer.CStrSize() - 1));
+}
+
+std::string writeTreeSchematron(const BehaviorTreeFactory& factory)
+{
+  // Build the pipe-delimited builtin node list, e.g. "|AlwaysFailure|Fallback|...|",
+  // then substitute the ##BUILTIN_PIPE## placeholder in the embedded template.
+  // The template itself lives in src/btcpp4_schematron.sch (human-readable);
+  // schematron_template.gen.h is generated from it by CMake.
+  std::ostringstream builtin_pipe_ss;
+  builtin_pipe_ss << "|";
+  for(const auto& name : factory.builtinNodes())
+    builtin_pipe_ss << name << "|";
+
+  std::string result = BT::detail::schematron_template;
+  const std::string placeholder = "##BUILTIN_PIPE##";
+  const std::string builtin_pipe = builtin_pipe_ss.str();
+  int replacements = 0;
+
+  for(std::size_t pos = result.find(placeholder); pos != std::string::npos;
+      pos = result.find(placeholder, pos))
+  {
+    result.replace(pos, placeholder.size(), builtin_pipe);
+    pos += builtin_pipe.size();
+    ++replacements;
+  }
+  if(replacements == 0)
+    throw RuntimeError("writeTreeSchematron: placeholder '", placeholder,
+                       "' not found in schematron template");
+  return result;
 }
 
 std::string WriteTreeToXML(const Tree& tree, bool add_metadata, bool add_builtin_models)
@@ -1374,6 +1935,7 @@ std::string WriteTreeToXML(const Tree& tree, bool add_metadata, bool add_builtin
 
   XMLElement* rootXML = doc.NewElement("root");
   rootXML->SetAttribute("BTCPP_format", 4);
+  rootXML->SetAttribute("BTCPP_version", libraryMajorMinorVersion().c_str());
   doc.InsertFirstChild(rootXML);
 
   addTreeToXML(tree, doc, rootXML, add_metadata, add_builtin_models);

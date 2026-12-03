@@ -3,7 +3,8 @@ name: ros2-rolling
 on:
   push:
     branches:
-      - main
+      - master
+      - main-picknik
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -16,12 +17,12 @@ jobs:
     strategy:
       matrix:
         env:
-          # rolling now targets Ubuntu 26.04 (resolute), for which packages.ros.org
-          # publishes no rolling debs yet. Pin to noble (24.04) until it does.
+          # rolling now targets Ubuntu 26.04 (resolute), which has no rolling
+          # debs yet. Pin to noble (24.04) until resolute is published.
           - {ROS_DISTRO: rolling, ROS_REPO: main, OS_CODE_NAME: noble}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: 'ros-industrial/industrial_ci@master'
         env: ${{matrix.env}}
         with:

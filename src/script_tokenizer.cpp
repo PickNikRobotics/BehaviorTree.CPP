@@ -239,11 +239,11 @@ std::vector<Token> tokenize(const std::string& source)
 
     const size_t start = i;
 
-    // String literal: the closing quote must match the opening quote.
-    if(c == '\'' || c == '"')
+    // Single-quoted string literal
+    if(c == '\'')
     {
       ++i;
-      while(i < len && source[i] != c)
+      while(i < len && source[i] != '\'')
       {
         ++i;
       }
