@@ -7,20 +7,19 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "win-64"]
 
 [target.win-64.tasks]
-# The GitHub windows-latest image ships only Visual Studio 2026. CMake's default
-# generator choice is a hardcoded list, so it has to be told about VS 18
-# explicitly -- and the generator itself only exists in cmake >= 4.2.
-build = "mkdir -p build && cd build && cmake ../ -G \"Visual Studio 18 2026\" -DCMAKE_BUILD_TYPE=Release && cmake --build . --parallel --config Release"
-test = "PATH=\"$PATH;build/Release\" build/tests/Release/behaviortree_cpp_picknik_test.exe"
+test = "PATH=\"$PATH;$PIXI_PROJECT_ROOT/build/Release\" ctest --test-dir build -C Release --output-on-failure --repeat until-pass:3"
 
 [target.linux-64.tasks]
 test = "./build/tests/behaviortree_cpp_picknik_test"
+# With Makefiles, --parallel without a number runs an unbounded make -j that
+# exhausts the memory of the CI runners; bound it to the number of cores.
+build = "mkdir -p build && cd build && cmake ../ -DCMAKE_BUILD_TYPE=Release && cmake --build . --parallel $(nproc) --config Release"
 
 [tasks]
 build = "mkdir -p build && cd build && cmake ../ -DCMAKE_BUILD_TYPE=Release && cmake --build . --parallel --config Release"
 
 [dependencies]
-cmake = ">=4.2"  # first version with the "Visual Studio 18 2026" generator
+cmake = ">=3.16.3"
 gmock = "1.14.*"
 sqlite = "3.40.*"
 zeromq = "4.3.*"

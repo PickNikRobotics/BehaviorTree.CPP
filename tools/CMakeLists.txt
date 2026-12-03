@@ -32,3 +32,13 @@ add_executable(bt4_picknik_nodes_model         bt_nodes_model.cpp )
 target_link_libraries(bt4_picknik_nodes_model  ${BTCPP_LIBRARY} )
 install(TARGETS bt4_picknik_nodes_model
         DESTINATION ${BTCPP_BIN_DESTINATION} )
+
+add_executable(bt4_picknik_generate_xsd         generate_xsd.cpp )
+target_link_libraries(bt4_picknik_generate_xsd  ${BTCPP_LIBRARY} )
+install(TARGETS bt4_picknik_generate_xsd
+        DESTINATION ${BTCPP_BIN_DESTINATION} )
+
+add_executable(bt4_picknik_generate_schematron         generate_schematron.cpp )
+target_link_libraries(bt4_picknik_generate_schematron  ${BTCPP_LIBRARY} )
+install(TARGETS bt4_picknik_generate_schematron
+        DESTINATION ${BTCPP_BIN_DESTINATION} )
