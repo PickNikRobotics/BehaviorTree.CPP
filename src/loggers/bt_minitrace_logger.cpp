@@ -1,7 +1,9 @@
 
 #include "behaviortree_cpp/loggers/bt_minitrace_logger.h"
 
+#ifndef MTR_ENABLED
 #define MTR_ENABLED true
+#endif
 #include "minitrace.h"
 
 namespace BT
@@ -17,6 +19,9 @@ MinitraceLogger::MinitraceLogger(const Tree& tree, const char* filename_json)
 
 MinitraceLogger::~MinitraceLogger()
 {
+  // Stop status callbacks before shutting down minitrace.
+  unsubscribeFromTreeChanges();
+
   mtr_flush();
   mtr_shutdown();
 }

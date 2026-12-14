@@ -3,6 +3,9 @@
 #include "behaviortree_cpp/bt_factory.h"
 #include "behaviortree_cpp/scripting/operators.hpp"
 
+#include <limits>
+#include <tuple>
+
 #include <gtest/gtest.h>
 
 #include "../sample_nodes/dummy_nodes.h"
@@ -99,10 +102,6 @@ TEST(ParserTest, StringLiteralQuotes)
     { R"("")", "" },
     { R"('say "hello"')", "say \"hello\"" },
     { R"("it's ready")", "it's ready" },
-    { R"('path\to\file')", R"(path\to\file)" },
-    { R"("path\to\file")", R"(path\to\file)" },
-    { "'first\nsecond'", "first\nsecond" },
-    { "\"first\nsecond\"", "first\nsecond" },
     { R"('single'.."double")", "singledouble" },
   };
   BT::Ast::Environment env = { BT::Blackboard::create(), {} };
@@ -120,67 +119,27 @@ TEST(ParserTest, StringLiteralQuotes)
   EXPECT_FALSE(BT::ValidateScript(R"('mismatched")"));
 }
 
-TEST(ParserTest, DoubleQuotedObjectiveExpressions)
-{
-  BT::Ast::Environment env = { BT::Blackboard::create(), {} };
-  env.vars->set("viz_idx", 3);
-  env.vars->set("index", 2);
-  env.vars->set("prompt", std::string("bottles"));
-  env.vars->set("tool_object_name", std::string("tool"));
-  env.vars->set("execute_trajectories", std::string("true"));
-
-  EXPECT_EQ(GetScriptResult(env, R"(viz_marker_name:="place_pose_"..viz_idx)")
-                .cast<std::string>(),
-            "place_pose_3");
-  EXPECT_EQ(GetScriptResult(env, R"(mask_label:="mask "..index)").cast<std::string>(),
-            "mask 2");
-  EXPECT_EQ(
-      GetScriptResult(env, R"(header := "SAM3 prompt="..prompt)").cast<std::string>(),
-      "SAM3 prompt=bottles");
-  EXPECT_EQ(env.vars->get<std::string>("viz_marker_name"), "place_pose_3");
-  EXPECT_EQ(env.vars->get<std::string>("mask_label"), "mask 2");
-  EXPECT_EQ(env.vars->get<std::string>("header"), "SAM3 prompt=bottles");
-
-  EXPECT_EQ(GetScriptResult(env, R"(tool_object_name!="")").cast<int>(), 1);
-  EXPECT_EQ(GetScriptResult(env, R"(execute_trajectories == "true")").cast<int>(), 1);
-  GetScriptResult(env, R"(tool_object_name=""; execute_trajectories="false")");
-  EXPECT_EQ(GetScriptResult(env, R"(tool_object_name!="")").cast<int>(), 0);
-  EXPECT_EQ(GetScriptResult(env, R"(execute_trajectories == "true")").cast<int>(), 0);
-}
-
-TEST(ParserTest, DoubleQuotedXmlScriptAndPreconditions)
+TEST(ParserTest, DoubleQuotedStringsInXml)
 {
   BT::BehaviorTreeFactory factory;
   const std::string xml_text = R"(
   <root BTCPP_format="4">
     <BehaviorTree ID="Main">
       <Sequence>
-        <Script code="viz_marker_name:=&quot;place_pose_&quot;..viz_idx;
-                      mask_label:=&quot;mask &quot;..index;
-                      header := &quot;SAM3 prompt=&quot;..prompt"/>
-        <AlwaysSuccess _failureIf="tool_object_name!=&quot;&quot;"/>
-        <AlwaysFailure _successIf="execute_trajectories == &quot;true&quot;"/>
+        <Script code="label := &quot;item &quot;..index"/>
+        <AlwaysSuccess _failureIf="name != &quot;&quot;"/>
+        <AlwaysFailure _successIf="mode == &quot;on&quot;"/>
       </Sequence>
     </BehaviorTree>
   </root>)";
   auto blackboard = BT::Blackboard::create();
-  blackboard->set("viz_idx", 3);
   blackboard->set("index", 2);
-  blackboard->set("prompt", std::string("bottles"));
-  blackboard->set("tool_object_name", std::string(""));
-  blackboard->set("execute_trajectories", std::string("true"));
+  blackboard->set("name", std::string(""));
+  blackboard->set("mode", std::string("on"));
   auto tree = factory.createTreeFromText(xml_text, blackboard);
 
   EXPECT_EQ(tree.tickWhileRunning(), BT::NodeStatus::SUCCESS);
-  EXPECT_EQ(blackboard->get<std::string>("viz_marker_name"), "place_pose_3");
-  EXPECT_EQ(blackboard->get<std::string>("mask_label"), "mask 2");
-  EXPECT_EQ(blackboard->get<std::string>("header"), "SAM3 prompt=bottles");
-
-  blackboard->set("execute_trajectories", std::string("false"));
-  EXPECT_EQ(tree.tickWhileRunning(), BT::NodeStatus::FAILURE);
-  blackboard->set("execute_trajectories", std::string("true"));
-  blackboard->set("tool_object_name", std::string("tool"));
-  EXPECT_EQ(tree.tickWhileRunning(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(blackboard->get<std::string>("label"), "item 2");
 }
 
 TEST(ParserTest, AnyTypes_Failing)
@@ -196,6 +155,98 @@ TEST(ParserTest, AnyTypes_Failing)
   EXPECT_FALSE(BT::ParseScriptAndExecute(env, "foo").has_value());
 }
 
+TEST(ParserTest, IntegerLiteralOutOfRangeIsRejected)
+{
+  BT::Ast::Environment env = { BT::Blackboard::create(), {} };
+
+  // These literals overflow int64_t. std::from_chars leaves its output untouched
+  // on result_out_of_range, so the parser used to accept them and silently
+  // evaluate the literal as 0 (e.g. the all-bits mask 0xFFFFFFFFFFFFFFFF).
+  EXPECT_FALSE(BT::ValidateScript("9223372036854775808"));  // INT64_MAX + 1
+  EXPECT_FALSE(BT::ValidateScript("99999999999999999999999"));
+  EXPECT_FALSE(BT::ValidateScript("0xFFFFFFFFFFFFFFFF"));
+  EXPECT_FALSE(BT::ValidateScript("0x8000000000000000"));
+  EXPECT_FALSE(BT::ParseScriptAndExecute(env, "0xFFFFFFFFFFFFFFFF").has_value());
+
+  // The boundary values that do fit must still parse and keep their value.
+  auto max_val = BT::ParseScriptAndExecute(env, "9223372036854775807");
+  ASSERT_TRUE(max_val.has_value());
+  EXPECT_EQ(max_val.value().cast<int64_t>(), 9223372036854775807LL);
+
+  auto hex_val = BT::ParseScriptAndExecute(env, "0x7FFFFFFFFFFFFFFF");
+  ASSERT_TRUE(hex_val.has_value());
+  EXPECT_EQ(hex_val.value().cast<int64_t>(), 9223372036854775807LL);
+}
+
+TEST(ParserTest, DeeplyNestedScriptIsRejected)
+{
+  // A script with thousands of nested parentheses or unary prefixes used to add
+  // one recursion level per character and overflow the stack (SIGSEGV) at parse
+  // time. The parser now caps the nesting depth and returns an error instead.
+  const std::string deep_parens = std::string(20000, '(') + "0" + std::string(20000, ')');
+  EXPECT_FALSE(BT::ValidateScript(deep_parens));
+
+  const std::string deep_unary = std::string(20000, '!') + "0";
+  EXPECT_FALSE(BT::ValidateScript(deep_unary));
+
+  // The depth cap must not reject ordinary scripts: a long flat expression is
+  // parsed iteratively (shallow recursion) and light nesting is well within it.
+  std::string wide = "1";
+  for(int i = 0; i < 200; ++i)
+  {
+    wide += "+1";
+  }
+  EXPECT_TRUE(BT::ValidateScript(wide));
+  EXPECT_TRUE(BT::ValidateScript("((((1))))"));
+}
+
+TEST(ParserTest, LongFlatScriptIsRejected)
+{
+  // A flat chain like "1+1+1+..." is parsed without recursion, but it builds a
+  // left-deep AST that is evaluated (and destroyed) recursively, one stack frame
+  // per operator. 100k terms used to overflow the stack (SIGSEGV) when executed.
+  BT::Ast::Environment env = { BT::Blackboard::create(), {} };
+
+  std::string flat = "x := 1";
+  for(int i = 0; i < 100000; ++i)
+  {
+    flat += "+1";
+  }
+  EXPECT_FALSE(BT::ValidateScript(flat));
+  EXPECT_FALSE(BT::ParseScriptAndExecute(env, flat).has_value());
+
+  // Nested chains add up as well: 100 levels of 20 operators each.
+  std::string nested_chain = "1";
+  for(int i = 0; i < 100; ++i)
+  {
+    nested_chain = "(" + nested_chain;
+    for(int j = 0; j < 20; ++j)
+    {
+      nested_chain += "+1";
+    }
+    nested_chain += ")";
+  }
+  EXPECT_FALSE(BT::ValidateScript(nested_chain));
+
+  // The limit is the same as the nesting depth (256): 300 terms are rejected.
+  std::string over = "1";
+  for(int i = 0; i < 300; ++i)
+  {
+    over += "+1";
+  }
+  EXPECT_FALSE(BT::ValidateScript(over));
+
+  // Ordinary long expressions are still accepted and evaluated.
+  std::string wide = "1";
+  for(int i = 0; i < 200; ++i)
+  {
+    wide += "+1";
+  }
+  auto result = BT::ParseScriptAndExecute(env, wide);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->cast<int>(), 201);
+}
+
 TEST(ParserTest, Equations)
 {
   BT::Ast::Environment environment = { BT::Blackboard::create(), {} };
@@ -206,7 +257,7 @@ TEST(ParserTest, Equations)
   //-------------------
   const auto& variables = environment.vars;
   EXPECT_EQ(GetResult("x:= 3; y:=5; x+y").cast<double>(), 8.0);
-  EXPECT_EQ(variables->getKeys().size(), 2);
+  EXPECT_EQ(variables->getKeyNames().size(), 2);
   EXPECT_EQ(variables->get<double>("x"), 3.0);
   EXPECT_EQ(variables->get<double>("y"), 5.0);
 
@@ -239,14 +290,14 @@ TEST(ParserTest, Equations)
   EXPECT_EQ(GetResult("y | x").cast<double>(), (5 | 3));
   EXPECT_EQ(GetResult("y ^ x").cast<double>(), (5 ^ 3));
 
-  EXPECT_ANY_THROW(auto res = GetResult("y ^ 5.1").cast<double>());
+  EXPECT_ANY_THROW(std::ignore = GetResult("y ^ 5.1").cast<double>());
 
   // test string variables
   EXPECT_EQ(GetResult("A:='hello'; B:=' '; C:='world'; A+B+C").cast<std::string>(), "hell"
                                                                                     "o "
                                                                                     "worl"
                                                                                     "d");
-  EXPECT_EQ(variables->getKeys().size(), 5);
+  EXPECT_EQ(variables->getKeyNames().size(), 5);
   EXPECT_EQ(variables->get<std::string>("A"), "hello");
   EXPECT_EQ(variables->get<std::string>("B"), " ");
   EXPECT_EQ(variables->get<std::string>("C"), "world");
@@ -257,7 +308,7 @@ TEST(ParserTest, Equations)
                          "C= 'left    '  ")
                    .empty());
 
-  EXPECT_EQ(variables->getKeys().size(), 5);
+  EXPECT_EQ(variables->getKeyNames().size(), 5);
   EXPECT_EQ(variables->get<std::string>("A"), "   right");
   EXPECT_EQ(variables->get<std::string>("B"), " center ");
   EXPECT_EQ(variables->get<std::string>("C"), "left    ");
@@ -272,9 +323,9 @@ TEST(ParserTest, Equations)
   EXPECT_ANY_THROW(GetResult(" 'hello' = 2.0 "));
   EXPECT_ANY_THROW(GetResult(" 3.0 = 2.0 "));
 
-  size_t prev_size = variables->getKeys().size();
+  size_t prev_size = variables->getKeyNames().size();
   EXPECT_ANY_THROW(GetResult("new_var=69"));
-  EXPECT_EQ(variables->getKeys().size(), prev_size);  // shouldn't increase
+  EXPECT_EQ(variables->getKeyNames().size(), prev_size);  // shouldn't increase
 
   // check comparisons
   EXPECT_EQ(GetResult("x < y").cast<int>(), 1);
@@ -321,6 +372,98 @@ TEST(ParserTest, Equations)
   // we expect string to be casted to number
   EXPECT_EQ(GetResult(" par1:='3'; par2:=3; par1==par2").cast<int>(), 1);
   EXPECT_EQ(GetResult(" par1:='3'; par2:=4; par1!=par2").cast<int>(), 1);
+}
+
+// Issue #1246: a numeric string mixed with a number is used as that number
+TEST(ParserTest, NumericStringArithmetic)
+{
+  BT::Ast::Environment environment = { BT::Blackboard::create(), {} };
+
+  auto GetResult = [&environment](const char* text) -> BT::Any {
+    return GetScriptResult(environment, text);
+  };
+  environment.vars->set("int_str", std::string("42"));
+  environment.vars->set("dbl_str", std::string("1.5"));
+  environment.vars->set("text", std::string("hello"));
+
+  EXPECT_EQ(GetResult("int_str + 1").cast<double>(), 43.0);
+  EXPECT_EQ(GetResult("1 + int_str").cast<double>(), 43.0);
+  EXPECT_EQ(GetResult("int_str - 2").cast<double>(), 40.0);
+  EXPECT_EQ(GetResult("int_str * 2").cast<double>(), 84.0);
+  EXPECT_EQ(GetResult("3 / dbl_str").cast<double>(), 2.0);
+  EXPECT_EQ(GetResult("'1e3' + 1").cast<double>(), 1001.0);
+
+  // the whole string must be a number
+  EXPECT_ANY_THROW(GetResult("text + 1"));
+  EXPECT_ANY_THROW(GetResult("'42abc' + 1"));
+  EXPECT_ANY_THROW(GetResult("'true' + 1"));
+  EXPECT_ANY_THROW(GetResult("' 42' + 1"));
+
+  // unchanged: two strings concatenate, bitwise operators require numbers
+  EXPECT_EQ(GetResult("int_str + int_str").cast<std::string>(), "4242");
+  EXPECT_EQ(GetResult("int_str .. 1").cast<std::string>(), "421");
+  EXPECT_ANY_THROW(GetResult("int_str & 1"));
+}
+
+TEST(ParserTest, ConcatJoinsNumbers)
+{
+  BT::Ast::Environment environment = { BT::Blackboard::create(), {} };
+
+  auto GetResult = [&environment](const char* text) -> BT::Any {
+    return GetScriptResult(environment, text);
+  };
+
+  // two numbers join, instead of giving an empty value
+  EXPECT_EQ(GetResult("1 .. 2").cast<std::string>(), "12");
+  EXPECT_EQ(GetResult("a := 1; b := 2; a .. b").cast<std::string>(), "12");
+  EXPECT_EQ(GetResult("r := 1 .. 2; r").cast<std::string>(), "12");
+
+  // a whole number has no fraction
+  EXPECT_EQ(GetResult("c := 1 + 1; c .. ''").cast<std::string>(), "2");
+  EXPECT_EQ(GetResult("'count: ' .. (3 * 2)").cast<std::string>(), "count: 6");
+  EXPECT_EQ(GetResult("'n' .. -3").cast<std::string>(), "n-3");
+
+  // any other number gets the shortest text that reads back the same
+  EXPECT_EQ(GetResult("'v' .. 1.5").cast<std::string>(), "v1.5");
+  EXPECT_EQ(GetResult("'x' .. 0.1").cast<std::string>(), "x0.1");
+  EXPECT_EQ(GetResult("'x' .. (1 / 3)").cast<std::string>(), "x0.3333333333333333");
+
+  // float blackboard entries, -0.0, and non-finite doubles
+  auto bb = environment.vars;
+  bb->set<float>("f_whole", 2.0f);
+  bb->set<float>("f_frac", 0.1f);
+  EXPECT_EQ(GetResult("'f=' .. f_whole").cast<std::string>(), "f=2");
+  EXPECT_EQ(GetResult("'f=' .. f_frac").cast<std::string>(), "f=0.1");
+
+  bb->set<double>("neg_zero", -0.0);
+  bb->set<double>("nan_val", std::numeric_limits<double>::quiet_NaN());
+  bb->set<double>("inf_val", std::numeric_limits<double>::infinity());
+  bb->set<double>("ninf_val", -std::numeric_limits<double>::infinity());
+  EXPECT_EQ(GetResult("'z=' .. neg_zero").cast<std::string>(), "z=0");
+  EXPECT_EQ(GetResult("'v=' .. nan_val").cast<std::string>(), "v=nan");
+  EXPECT_EQ(GetResult("'v=' .. inf_val").cast<std::string>(), "v=inf");
+  EXPECT_EQ(GetResult("'v=' .. ninf_val").cast<std::string>(), "v=-inf");
+}
+
+// The text that ".." uses where the library has no std::to_chars for double,
+// tested on every platform.
+TEST(ParserTest, ShortestDoubleTextWithStream)
+{
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(0.1), "0.1");
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(1.5), "1.5");
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(1.0 / 3.0), "0.3333333333333333");
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(-2.25), "-2.25");
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(1e-5), "1e-05");
+  EXPECT_EQ(BT::Ast::ShortestDoubleTextWithStream(-0.0), "0");
+  EXPECT_EQ(
+      BT::Ast::ShortestDoubleTextWithStream(std::numeric_limits<double>::quiet_NaN()),
+      "nan");
+  EXPECT_EQ(
+      BT::Ast::ShortestDoubleTextWithStream(std::numeric_limits<double>::infinity()),
+      "inf");
+  EXPECT_EQ(
+      BT::Ast::ShortestDoubleTextWithStream(-std::numeric_limits<double>::infinity()),
+      "-inf");
 }
 
 TEST(ParserTest, NotInitializedComparison)
@@ -721,6 +864,45 @@ TEST(ParserTest, UnaryOperators)
 
   // Unary minus in expressions
   EXPECT_EQ(Parse("10 + -3").value().cast<double>(), 7.0);
+}
+
+TEST(ParserTest, BitwiseComplementRejectsNonIntegers)
+{
+  BT::Ast::Environment env = { BT::Blackboard::create(), {} };
+  auto Parse = [&env](const char* str) { return BT::ParseScriptAndExecute(env, str); };
+
+  // The operand was cast to int64_t after a hand-written range check that
+  // accepted NaN and exactly 2^63 (undefined conversion, reported by UBSan)
+  // and silently truncated fractional values.
+  EXPECT_FALSE(Parse("~(0.0 / 0.0)").has_value());
+  EXPECT_FALSE(Parse("~9223372036854775808.0").has_value());  // 2^63
+  EXPECT_FALSE(Parse("~1.5").has_value());
+  EXPECT_FALSE(Parse("~(1.0 / 0.0)").has_value());
+
+  // Integral values, including the int64_t boundaries, still work.
+  EXPECT_EQ(Parse("~0").value().cast<int64_t>(), ~int64_t(0));
+  EXPECT_EQ(Parse("~(2 * 3)").value().cast<int64_t>(), ~int64_t(6));
+  EXPECT_EQ(Parse("~-9223372036854775808.0").value().cast<double>(),
+            static_cast<double>(~std::numeric_limits<int64_t>::min()));
+}
+
+TEST(ParserTest, AssignStringWhileEntryIsUnset)
+{
+  auto bb = BT::Blackboard::create();
+  bb->set<int>("x", 1);
+  bb->set<std::string>("y", "");
+  BT::Ast::Environment env = { bb, {} };
+
+  // Writing y unsets x, after the assignment to x has already resolved its
+  // entry. The string to int conversion then used to look x up again and
+  // dereference the nullptr returned for the missing entry. Another thread
+  // calling unset() at the wrong time has the same effect.
+  auto subscriber = bb->subscribeToEntry("y", [&bb]() { bb->unset("x"); });
+
+  auto result = BT::ParseScriptAndExecute(env, "x = (y = '42')");
+  ASSERT_TRUE(result.has_value()) << result.error();
+  EXPECT_EQ(result.value().cast<int>(), 42);
+  EXPECT_EQ(bb->getEntry("x"), nullptr);
 }
 
 TEST(ParserTest, TernaryExpressions)

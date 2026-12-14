@@ -1,0 +1,42 @@
+name: ros2-lyrical
+
+on:
+  push:
+    branches:
+      - master
+      - main-picknik
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  industrial_ci:
+    strategy:
+      matrix:
+        env:
+          # TARGET_CMAKE_ARGS emulates the ROS build farm (bloom/debhelper),
+          # which configures with -DCMAKE_INSTALL_LIBDIR=lib/<multiarch>.
+          # AFTER_SCRIPT asserts that the library is still installed to
+          # $prefix/lib, as required by ament tooling (see issue #1175).
+          # Release: downstream packages (e.g. Nav2) build our headers with
+          # -Werror on this GCC; -Wnull-dereference only fires with
+          # optimization enabled (see issue #1288).
+          - ROS_DISTRO: lyrical
+            ROS_REPO: main
+            TARGET_CMAKE_ARGS: >-
+              -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu
+              -DCMAKE_BUILD_TYPE=Release
+            AFTER_SCRIPT: >-
+              lib=$(find "$BASEDIR/target_ws/install" -name libbehaviortree_cpp_picknik.so);
+              echo "libbehaviortree_cpp_picknik.so installed at: ${lib:-NOT FOUND}";
+              [[ "$lib" == */install/behaviortree_cpp_picknik/lib/libbehaviortree_cpp_picknik.so ]]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: 'ros-industrial/industrial_ci@master'
+        env: ${{matrix.env}}
+        with:
+            package-name: behaviortree_cpp

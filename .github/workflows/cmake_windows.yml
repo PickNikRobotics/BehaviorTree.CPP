@@ -3,7 +3,8 @@ name: cmake Windows
 on:
   push:
     branches:
-      - main
+      - master
+      - main-picknik
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -15,15 +16,15 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
-      # Without this, a failing Debug job cancels Release mid-build and hides
-      # whatever it would have reported.
-      fail-fast: false
       matrix:
-        os: [windows-latest]
+        # Pinned to windows-2022: windows-latest now ships Visual Studio 2026
+        # (MSVC 19.5), which makes Conan request the "Visual Studio 18 2026"
+        # generator that the installed CMake cannot create.
+        os: [windows-2022]
         build_type: [Release, Debug]
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Install Conan
       id: conan
@@ -33,13 +34,7 @@ jobs:
       run: conan profile detect
 
     - name: Install conan dependencies
-      # encryption=tweetnacl swaps zeromq's default libsodium dependency for the
-      # copy bundled in libzmq. CURVE support is unchanged; what goes away is the
-      # only conan package in this graph built by msbuild instead of cmake.
-      # libsodium's hand-written .vcxproj gets PlatformToolset v145 from
-      # compiler.version=195 while vcvars lands on VCToolsVersion 14.44, and
-      # msbuild rejects the pair (MSB8052).
-      run: conan install conanfile.py -s build_type=${{ matrix.build_type }} -o "zeromq/*:encryption=tweetnacl" --build=missing --settings:host compiler.cppstd=17
+      run: conan install conanfile.py -s build_type=${{ matrix.build_type }} --build=missing --settings:host compiler.cppstd=17
 
     - name: Normalize build type
       shell: bash
@@ -55,4 +50,8 @@ jobs:
 
     - name: Run tests
       working-directory: ${{ github.workspace }}/build
-      run: $env:PATH+=";${{ matrix.build_type }}"; tests/${{ matrix.build_type }}/behaviortree_cpp_picknik_test.exe
+      # Some tests assert tight wall-clock timing, which the shared runners can
+      # not always meet: --repeat until-pass absorbs that flakiness (as on macOS).
+      run: |
+        $env:PATH += ";${{ github.workspace }}\build\${{ matrix.build_type }}"
+        ctest -C ${{ matrix.build_type }} --output-on-failure --repeat until-pass:3

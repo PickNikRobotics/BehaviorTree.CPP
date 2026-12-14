@@ -59,6 +59,8 @@ public:
     if(status() == NodeStatus::IDLE)
     {
       child_running_ = false;
+      current_queue_.reset();
+
       // special case: the port contains a string that was converted to SharedQueue<T>
       if(static_queue_)
       {
@@ -94,25 +96,6 @@ public:
             // Accept std::vector<T> from upstream nodes. Issue #969.
             const auto& vec = vec_result.value();
             current_queue_ = std::make_shared<std::deque<T>>(vec.begin(), vec.end());
-          }
-          else if(auto any_vec_result = any_ref.get()->tryCast<std::vector<BT::Any>>())
-          {
-            // Fork divergence: setOutput<std::vector<T>>() stores vectors as
-            // std::vector<BT::Any>, so neither of the casts above matches. Unwrap
-            // each element back to T.
-            auto queue = std::make_shared<std::deque<T>>();
-            for(const auto& element : any_vec_result.value())
-            {
-              auto element_result = element.tryCast<T>();
-              if(!element_result)
-              {
-                throw RuntimeError("LoopNode: port 'queue' holds a vector<Any> whose "
-                                   "element cannot be cast to the loop type: ",
-                                   element_result.error());
-              }
-              queue->push_back(element_result.value());
-            }
-            current_queue_ = std::move(queue);
           }
           else if(any_ref.get()->isString())
           {

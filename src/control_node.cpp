@@ -13,6 +13,8 @@
 
 #include "behaviortree_cpp/control_node.h"
 
+#include "behaviortree_cpp/controls/finally_node.h"
+
 namespace BT
 {
 ControlNode::ControlNode(const std::string& name, const NodeConfig& config)
@@ -43,6 +45,11 @@ void ControlNode::resetChildren()
     {
       child->haltNode();
     }
+    if(auto* finally_node = dynamic_cast<FinallyNode*>(child);
+       finally_node != nullptr && finally_node->isHalting())
+    {
+      continue;
+    }
     child->resetStatus();
   }
 }
@@ -57,16 +64,12 @@ void ControlNode::haltChild(size_t i)
   auto* child = children_nodes_[i];
   if(child->status() == NodeStatus::RUNNING)
   {
-    try
-    {
-      child->haltNode();
-    }
-    catch(...)
-    {
-      // Don't leave the child RUNNING, or the next reset would halt it again.
-      child->resetStatus();
-      throw;
-    }
+    child->haltNode();
+  }
+  if(auto* finally_node = dynamic_cast<FinallyNode*>(child);
+     finally_node != nullptr && finally_node->isHalting())
+  {
+    return;
   }
   child->resetStatus();
 }

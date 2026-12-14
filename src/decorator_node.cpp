@@ -13,6 +13,8 @@
 
 #include "behaviortree_cpp/decorator_node.h"
 
+#include "behaviortree_cpp/controls/finally_node.h"
+
 namespace BT
 {
 DecoratorNode::DecoratorNode(const std::string& name, const NodeConfig& config)
@@ -60,6 +62,11 @@ void DecoratorNode::resetChild()
   {
     child_node_->haltNode();
   }
+  if(auto* finally_node = dynamic_cast<FinallyNode*>(child_node_);
+     finally_node != nullptr && finally_node->isHalting())
+  {
+    return;
+  }
   child_node_->resetStatus();
 }
 
@@ -77,10 +84,17 @@ NodeStatus SimpleDecoratorNode::tick()
 NodeStatus DecoratorNode::executeTick()
 {
   const NodeStatus status = TreeNode::executeTick();
-  const NodeStatus child_status = child()->status();
-  if(child_status == NodeStatus::SUCCESS || child_status == NodeStatus::FAILURE)
+  // Safety net for the decorators that don't reset a completed child.
+  // Not applied while the decorator is RUNNING: an asynchronous child
+  // (ThreadedAction) may complete right after tick() has seen it RUNNING, and
+  // resetting it here would discard its result, i.e. execute the action twice.
+  if(status != NodeStatus::RUNNING)
   {
-    child()->resetStatus();
+    const NodeStatus child_status = child()->status();
+    if(child_status == NodeStatus::SUCCESS || child_status == NodeStatus::FAILURE)
+    {
+      child()->resetStatus();
+    }
   }
   return status;
 }
