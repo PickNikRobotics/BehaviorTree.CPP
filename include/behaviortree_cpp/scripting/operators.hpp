@@ -15,8 +15,14 @@
 #include "behaviortree_cpp/scripting/any_types.hpp"
 #include "behaviortree_cpp/scripting/script_parser.hpp"
 
+#include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -48,6 +54,120 @@ inline double StringToDouble(const Any& value, const Environment& env)
     }
   }
   return value.cast<double>();
+}
+
+// Replace a string holding a whole number (e.g. "42" or "1.5") with that number.
+// Unlike StringToDouble, it rejects numeric prefixes, booleans and enums.
+inline void NumericStringToNumber(Any& value)
+{
+  const auto str = value.cast<std::string>();
+  const char* end = str.data() + str.size();
+  int64_t int_val = 0;
+  const auto [ptr, ec] = std::from_chars(str.data(), end, int_val);
+  double dbl_val = 0;
+  if(ec == std::errc() && ptr == end)
+  {
+    value = Any(int_val);
+  }
+  else if(parseDouble(str, dbl_val, /*require_full_consumption=*/true))
+  {
+    value = Any(dbl_val);
+  }
+}
+
+// Shortest text that reads back as the same floating-point value, from a classic-locale
+// stream: add digits until parseDouble reads the text back unchanged. Used
+// where the library has no std::to_chars for floating-point types (e.g. Apple's libc++).
+template <typename FloatT>
+inline std::string ShortestFloatTextWithStream(FloatT number)
+{
+  if(std::isnan(number))
+  {
+    return "nan";
+  }
+  if(!std::isfinite(number))
+  {
+    return std::signbit(number) ? "-inf" : "inf";
+  }
+  if(number == FloatT{ 0 })
+  {
+    return "0";
+  }
+
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  std::string text;
+  for(int precision = 1; precision <= std::numeric_limits<FloatT>::max_digits10;
+      ++precision)
+  {
+    stream.str("");
+    stream.clear();
+    stream << std::setprecision(precision) << number;
+    text = stream.str();
+    double read_back = 0.0;
+    if(parseDouble(text, read_back, /*require_full_consumption=*/true) &&
+       static_cast<FloatT>(read_back) == number)
+    {
+      break;
+    }
+  }
+  return text;
+}
+
+inline std::string ShortestDoubleTextWithStream(double number)
+{
+  return ShortestFloatTextWithStream(number);
+}
+
+template <typename FloatT>
+inline std::string FormatFloatingForConcat(FloatT number)
+{
+  if(std::isnan(number))
+  {
+    return "nan";
+  }
+  if(!std::isfinite(number))
+  {
+    return std::signbit(number) ? "-inf" : "inf";
+  }
+  if(number == FloatT{ 0 })
+  {
+    return "0";
+  }
+
+  // Below 2^digits every whole value is exact, and the cast to int64_t is defined.
+  constexpr uint64_t kExactIntegerLimit = uint64_t{ 1 }
+                                          << std::numeric_limits<FloatT>::digits;
+  if(std::trunc(number) == number &&
+     std::abs(static_cast<double>(number)) < static_cast<double>(kExactIntegerLimit))
+  {
+    return std::to_string(static_cast<int64_t>(number));
+  }
+#if __cpp_lib_to_chars >= 201611L
+  char buffer[32];
+  const auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), number);
+  if(ec == std::errc())
+  {
+    return std::string(buffer, ptr);
+  }
+#endif
+  return ShortestFloatTextWithStream(number);
+}
+
+// Text of a number for the ".." operator. A whole number has no fraction, so
+// "1 + 1" joins as "2" rather than "2.000000"; any other value gets the
+// shortest text that reads back as the same value. Independent of the locale.
+inline std::string NumberToConcatString(const Any& value)
+{
+  if(value.isIntegral())
+  {
+    return value.cast<std::string>();
+  }
+  if(value.isType<float>())
+  {
+    return FormatFloatingForConcat<float>(static_cast<float>(value.cast<double>()));
+  }
+  return FormatFloatingForConcat<double>(value.cast<double>());
 }
 
 struct ExprBase
@@ -129,18 +249,38 @@ struct ExprUnaryArithmetic : ExprBase
         case negate:
           return Any(-rv);
         case complement:
-          if(rv > static_cast<double>(std::numeric_limits<int64_t>::max()) ||
-             rv < static_cast<double>(std::numeric_limits<int64_t>::min()))
+          // Use the checked conversion, like the binary bitwise operators do.
+          // A plain static_cast is undefined for NaN and for values at or
+          // beyond the int64_t range: the hand-written comparison used here
+          // before let NaN (every comparison is false) and 2^63 (not greater
+          // than double(INT64_MAX), which rounds up to 2^63) through, and
+          // silently truncated fractional values.
+          try
+          {
+            return Any(static_cast<double>(~rhs_v.cast<int64_t>()));
+          }
+          catch(const std::exception&)
           {
             throw RuntimeError("Number out of range for bitwise operation");
           }
-          return Any(static_cast<double>(~static_cast<int64_t>(rv)));
         case logical_not:
           return Any(static_cast<double>(!static_cast<bool>(rv)));
       }
     }
     else if(rhs_v.isString())
     {
+      if(op == logical_not)
+      {
+        const auto str = rhs_v.cast<std::string>();
+        if(str == "true" || str == "True" || str == "TRUE" || str == "1")
+        {
+          return Any(0.0);
+        }
+        if(str == "false" || str == "False" || str == "FALSE" || str == "0")
+        {
+          return Any(1.0);
+        }
+      }
       throw RuntimeError("Invalid operator for std::string");
     }
     throw RuntimeError("ExprUnaryArithmetic: undefined");
@@ -213,11 +353,35 @@ struct ExprBinaryArithmetic : ExprBase
       throw RuntimeError(ErrorNotInit("right", opStr()));
     }
 
-    // If just one value is strongly typed as a number, and the other can be casted to one, do arithmetic. If both are not strongly typed, continue. In the case of `+`, non-strongly typed values will result in concatenation.
-    bool are_numbers = (rhs_v.isNumber() && lhs_v.isNumber()) ||
-                       ((rhs_v.tryCast<double>().has_value() && lhs_v.isNumber()) !=
-                        (rhs_v.isNumber() && lhs_v.tryCast<double>().has_value()));
-    if(are_numbers)
+    // ".." joins the text of strings and numbers, two numbers included
+    // ("1 .. 2" is "12"). The arithmetic branch below has no case for it.
+    if(op == concat)
+    {
+      if((lhs_v.isString() || lhs_v.isNumber()) && (rhs_v.isString() || rhs_v.isNumber()))
+      {
+        const auto text = [](const Any& v) {
+          return v.isString() ? v.cast<std::string>() : NumberToConcatString(v);
+        };
+        return Any(text(lhs_v) + text(rhs_v));
+      }
+      throw RuntimeError("Operation not permitted");
+    }
+
+    // A numeric string mixed with a number is used as that number, e.g. the
+    // literal SubTree port int_val="42" in "int_val + 1"
+    if(op == plus || op == minus || op == times || op == div)
+    {
+      if(lhs_v.isString() && rhs_v.isNumber())
+      {
+        NumericStringToNumber(lhs_v);
+      }
+      else if(lhs_v.isNumber() && rhs_v.isString())
+      {
+        NumericStringToNumber(rhs_v);
+      }
+    }
+
+    if(rhs_v.isNumber() && lhs_v.isNumber())
     {
       auto lv = lhs_v.cast<double>();
       auto rv = rhs_v.cast<double>();
@@ -285,12 +449,6 @@ struct ExprBinaryArithmetic : ExprBase
       }
     }
     else if(rhs_v.isString() && lhs_v.isString() && op == plus)
-    {
-      return Any(lhs_v.cast<std::string>() + rhs_v.cast<std::string>());
-    }
-    else if(op == concat && ((rhs_v.isString() && lhs_v.isString()) ||
-                             (rhs_v.isString() && lhs_v.isNumber()) ||
-                             (rhs_v.isNumber() && lhs_v.isString())))
     {
       return Any(lhs_v.cast<std::string>() + rhs_v.cast<std::string>());
     }
@@ -546,7 +704,7 @@ struct ExprAssignment : ExprBase
     }
     auto value = rhs->evaluate(env);
 
-    std::scoped_lock lock(entry->entry_mutex);
+    std::unique_lock lock(entry->entry_mutex);
     auto* dst_ptr = &entry->value;
 
     auto errorPrefix = [dst_ptr, &key]() {
@@ -572,9 +730,9 @@ struct ExprAssignment : ExprBase
         // special case: string to other type.
         // Check if we can use the StringConverter
         auto const str = value.cast<std::string>();
-        const auto* entry_info = env.vars->entryInfo(key);
-
-        if(auto converter = entry_info->converter())
+        // Use the entry locked above. Looking the key up again could return
+        // nullptr, or a different entry, if it was unset in the meantime.
+        if(auto converter = entry->info.converter())
         {
           *dst_ptr = converter(str);
         }
@@ -608,7 +766,14 @@ struct ExprAssignment : ExprBase
       }
       entry->sequence_id++;
       entry->stamp = std::chrono::steady_clock::now().time_since_epoch();
-      return *dst_ptr;
+      const Any result = *dst_ptr;
+      auto update_signal = entry->update_signal;
+      lock.unlock();
+      if(update_signal)
+      {
+        update_signal->notify();
+      }
+      return result;
     }
 
     if(dst_ptr->empty())
@@ -664,7 +829,14 @@ struct ExprAssignment : ExprBase
     temp_variable.copyInto(*dst_ptr);
     entry->sequence_id++;
     entry->stamp = std::chrono::steady_clock::now().time_since_epoch();
-    return *dst_ptr;
+    const Any result = *dst_ptr;
+    auto update_signal = entry->update_signal;
+    lock.unlock();
+    if(update_signal)
+    {
+      update_signal->notify();
+    }
+    return result;
   }
 };
 }  // namespace BT::Ast

@@ -15,8 +15,21 @@
 #define BT_FACTORY_H
 
 #include "behaviortree_cpp/behavior_tree.h"
+#ifdef BTCPP_SYSTEM_JSON
+#include <nlohmann/json.hpp>
+#else
 #include "behaviortree_cpp/contrib/json.hpp"
+#endif
+#ifdef BTCPP_SYSTEM_MAGIC_ENUM
+// magic_enum 0.9.6 moved its headers into a magic_enum/ subdirectory
+#if __has_include(<magic_enum/magic_enum.hpp>)
+#include <magic_enum/magic_enum.hpp>
+#else
+#include <magic_enum.hpp>
+#endif
+#else
 #include "behaviortree_cpp/contrib/magic_enum.hpp"
+#endif
 #include "behaviortree_cpp/utils/polymorphic_cast_registry.hpp"
 
 #include <filesystem>
@@ -61,7 +74,7 @@ inline TreeNodeManifest CreateManifest(const std::string& ID,
 #endif
 
 #else
-#define BTCPP_EXPORT static
+#define BTCPP_EXPORT [[maybe_unused]] static
 #endif
 /* Use this macro to automatically register one or more custom Nodes
 * into a factory. For instance:
@@ -84,7 +97,7 @@ inline TreeNodeManifest CreateManifest(const std::string& ID,
   BTCPP_EXPORT void BT_RegisterNodesFromPlugin(BT::BehaviorTreeFactory& factory)
 // NOLINTEND(cppcoreguidelines-macro-usage,bugprone-macro-parentheses)
 
-constexpr const char* PLUGIN_SYMBOL = "BT_RegisterNodesFromPlugin";
+inline constexpr const char* PLUGIN_SYMBOL = "BT_RegisterNodesFromPlugin";
 
 bool WildcardMatch(const std::string& str, StringView filter);
 
@@ -118,6 +131,8 @@ public:
 
   void initialize();
 
+  /// Halt the tree and wake tickWhileRunning(). Concurrent or reentrant calls
+  /// return immediately while the first call is still halting the tree.
   void haltTree();
 
   [[nodiscard]] TreeNode* rootNode() const;
@@ -129,6 +144,11 @@ public:
     * @param timeout  duration of the sleep
     * @return         true if the timeout was NOT reached and the signal was received.
     *
+    * @note On MSVC, std::condition_variable::wait_for() rounds the timeout up to the
+    * system timer resolution (about 15.6 ms), see microsoft/STL#2173. A short sleep, e.g.
+    * in tickWhileRunning(), can take much longer there. Calling timeBeginPeriod(1) once
+    * at startup (Windows API, links winmm) restores a 1 ms resolution.
+    *
     * */
   bool sleep(std::chrono::system_clock::duration timeout);
 
@@ -136,6 +156,14 @@ public:
    * @brief Wake up the tree. This will interrupt the sleep() method.
    */
   void emitWakeUpSignal();
+
+  /**
+   * @brief Returns the shared WakeUpSignal used by this tree.
+   * This can be used to check for preemption externally, e.g. when
+   * implementing custom sleep logic with a different clock source.
+   * Returns nullptr if the tree has not been initialized yet.
+   */
+  [[nodiscard]] std::shared_ptr<WakeUpSignal> wakeUpSignal() const;
 
   ~Tree();
 
@@ -308,6 +336,10 @@ public:
      *
      * where "tree_id" come from the XML attribute <BehaviorTree ID="tree_id">
      *
+     * If a tree with the same ID is already registered, the new definition
+     * replaces it. A warning is printed when the previous definition came from
+     * a different file (or from the same document); reloading the same file
+     * is silent.
      */
   void registerBehaviorTreeFromFile(const std::filesystem::path& filename);
 

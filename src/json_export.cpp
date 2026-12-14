@@ -1,10 +1,6 @@
 #include "behaviortree_cpp/json_export.h"
 
-namespace
-{
-constexpr std::string_view kTypeField = "__type";
-constexpr std::string_view kValueField = "value";
-}  // namespace
+#include <limits>
 
 namespace BT
 {
@@ -21,23 +17,19 @@ bool JsonExporter::toJson(const Any& any, nlohmann::json& dst) const
 
   if(any.isString())
   {
-    dst[kTypeField] = "string";
-    dst[kValueField] = any.cast<std::string>();
+    dst = any.cast<std::string>();
   }
   else if(type == typeid(int64_t))
   {
-    dst[kTypeField] = "int64_t";
-    dst[kValueField] = any.cast<int64_t>();
+    dst = any.cast<int64_t>();
   }
   else if(type == typeid(uint64_t))
   {
-    dst[kTypeField] = "uint64_t";
-    dst[kValueField] = any.cast<uint64_t>();
+    dst = any.cast<uint64_t>();
   }
   else if(type == typeid(double))
   {
-    dst[kTypeField] = "double";
-    dst[kValueField] = any.cast<double>();
+    dst = any.cast<double>();
   }
   else if(type == typeid(std::vector<double>))
   {
@@ -64,8 +56,6 @@ bool JsonExporter::toJson(const Any& any, nlohmann::json& dst) const
     }
     else
     {
-      dst[kTypeField] = demangle(type);
-      dst[kValueField] = any.empty() ? "no value set" : "no JSON converter registered";
       return false;
     }
   }
@@ -78,56 +68,33 @@ JsonExporter::ExpectedEntry JsonExporter::fromJson(const nlohmann::json& source)
   {
     return Entry{ BT::Any(), BT::TypeInfo::Create<std::nullptr_t>() };
   }
-  // Fork divergence: toJson() above serializes primitives in the tagged form
-  // {"__type": <name>, "value": <primitive>} so they match how custom types are
-  // represented. Accept that form here, then fall through to upstream's
-  // bare-primitive handling so both wire formats round-trip.
-  // Dispatch on __type naming a primitive, not merely on a "value" field being
-  // present: a registered custom type is free to have its own "value" member, and
-  // toJson() also emits {__type, value} for types with no converter registered.
-  // Keying off presence alone would silently import either as a std::string.
-  if(source.is_object() && source.contains(kTypeField) && source[kTypeField].is_string())
-  {
-    const auto type_name = source[kTypeField].get<std::string>();
-    const auto source_value_it = source.find(kValueField);
-    if(source_value_it != source.end())
-    {
-      if(type_name == "string" && source_value_it->is_string())
-      {
-        return Entry{ BT::Any(source_value_it->get<std::string>()),
-                      BT::TypeInfo::Create<std::string>() };
-      }
-      if(type_name == "uint64_t" && source_value_it->is_number_unsigned())
-      {
-        return Entry{ BT::Any(source_value_it->get<uint64_t>()),
-                      BT::TypeInfo::Create<uint64_t>() };
-      }
-      if(type_name == "int64_t" && source_value_it->is_number_integer())
-      {
-        return Entry{ BT::Any(source_value_it->get<int64_t>()),
-                      BT::TypeInfo::Create<int64_t>() };
-      }
-      if(type_name == "double" && source_value_it->is_number_float())
-      {
-        return Entry{ BT::Any(source_value_it->get<double>()),
-                      BT::TypeInfo::Create<double>() };
-      }
-      if(type_name == "bool" && source_value_it->is_boolean())
-      {
-        return Entry{ BT::Any(source_value_it->get<bool>()),
-                      BT::TypeInfo::Create<bool>() };
-      }
-    }
-  }
 
   if(source.is_string())
   {
     return Entry{ BT::Any(source.get<std::string>()),
                   BT::TypeInfo::Create<std::string>() };
   }
+  // get<int>() silently wraps any value outside the int range, so keep the
+  // width when the number doesn't fit. This lets an int64_t/uint64_t entry
+  // survive an export/import round-trip instead of coming back truncated.
+  if(source.is_number_unsigned())
+  {
+    const uint64_t value = source.get<uint64_t>();
+    if(value <= static_cast<uint64_t>(std::numeric_limits<int>::max()))
+    {
+      return Entry{ BT::Any(static_cast<int>(value)), BT::TypeInfo::Create<int>() };
+    }
+    return Entry{ BT::Any(value), BT::TypeInfo::Create<uint64_t>() };
+  }
   if(source.is_number_integer())
   {
-    return Entry{ BT::Any(source.get<int>()), BT::TypeInfo::Create<int>() };
+    const int64_t value = source.get<int64_t>();
+    if(value >= static_cast<int64_t>(std::numeric_limits<int>::min()) &&
+       value <= static_cast<int64_t>(std::numeric_limits<int>::max()))
+    {
+      return Entry{ BT::Any(static_cast<int>(value)), BT::TypeInfo::Create<int>() };
+    }
+    return Entry{ BT::Any(value), BT::TypeInfo::Create<int64_t>() };
   }
   if(source.is_number_float())
   {
@@ -141,7 +108,8 @@ JsonExporter::ExpectedEntry JsonExporter::fromJson(const nlohmann::json& source)
   // basic vectors
   if(source.is_array() && source.size() > 0 && !source.contains("__type"))
   {
-    const auto first_element = source[0];
+    // Not a copy: it would recurse once per nesting level of the untrusted value
+    const auto& first_element = source[0];
     if(first_element.is_string())
     {
       return Entry{ BT::Any(source.get<std::vector<std::string>>()),
@@ -149,8 +117,14 @@ JsonExporter::ExpectedEntry JsonExporter::fromJson(const nlohmann::json& source)
     }
     if(first_element.is_number_integer())
     {
-      return Entry{ BT::Any(source.get<std::vector<int>>()),
-                    BT::TypeInfo::Create<std::vector<int>>() };
+      // the type comes from the first element only: check every element
+      std::vector<int> values;
+      values.reserve(source.size());
+      for(const auto& element : source)
+      {
+        values.push_back(details::JsonToInteger<int>(element));
+      }
+      return Entry{ BT::Any(values), BT::TypeInfo::Create<std::vector<int>>() };
     }
     if(first_element.is_number_float())
     {

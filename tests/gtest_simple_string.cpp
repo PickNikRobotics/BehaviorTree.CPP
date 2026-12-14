@@ -152,7 +152,8 @@ TEST(SimpleStringTest, CopyAssignmentToDefault)
 TEST(SimpleStringTest, SelfCopyAssignment)
 {
   SimpleString s("test");
-  s = s;
+  const auto& alias = s;  // hide the self-assignment from -Wself-assign
+  s = alias;
   EXPECT_EQ(s.size(), 4);
   EXPECT_STREQ(s.data(), "test");
 }
@@ -215,7 +216,8 @@ TEST(SimpleStringTest, MoveAssignmentToDefault)
 TEST(SimpleStringTest, SelfMoveAssignment)
 {
   SimpleString s("test");
-  s = std::move(s);
+  auto& alias = s;  // hide the self-move from -Wself-move
+  s = std::move(alias);
   EXPECT_EQ(s.size(), 4);
   EXPECT_STREQ(s.data(), "test");
 }
@@ -375,6 +377,31 @@ TEST(SimpleStringTest, EmptyStringComparison)
   EXPECT_TRUE(nonEmpty > empty1);
   EXPECT_TRUE(empty1 <= nonEmpty);
   EXPECT_TRUE(nonEmpty >= empty1);
+}
+
+// Test comparison of strings that hold embedded NUL bytes
+TEST(SimpleStringTest, ComparisonWithEmbeddedNull)
+{
+  const SimpleString s1(std::string("a\0b", 3));
+  const SimpleString s2(std::string("a\0c", 3));
+  const SimpleString s3(std::string("a\0b", 3));
+
+  EXPECT_FALSE(s1 == s2);
+  EXPECT_TRUE(s1 != s2);
+  EXPECT_TRUE(s1 < s2);
+  EXPECT_FALSE(s1 > s2);
+
+  EXPECT_TRUE(s1 == s3);
+  EXPECT_FALSE(s1 != s3);
+
+  // same thing with the heap representation
+  const SimpleString l1(std::string("0123456789abcdef\0b", 18));
+  const SimpleString l2(std::string("0123456789abcdef\0c", 18));
+
+  EXPECT_FALSE(l1.isSOO());
+  EXPECT_FALSE(l1 == l2);
+  EXPECT_TRUE(l1 != l2);
+  EXPECT_TRUE(l1 < l2);
 }
 
 // Test that SimpleString size is as expected (16 bytes)

@@ -3,7 +3,8 @@ name: ros2
 on:
   push:
     branches:
-      - main
+      - master
+      - main-picknik
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -20,7 +21,7 @@ jobs:
           - {ROS_DISTRO: jazzy, ROS_REPO: main}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: 'ros-industrial/industrial_ci@master'
         env: ${{matrix.env}}
         with:

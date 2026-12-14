@@ -41,7 +41,16 @@ public:
 
   ~DelayNode() override
   {
-    halt();
+    // Only stop the timer thread here; do NOT call halt(). During tree
+    // destruction the child node may already be gone: nodes are owned by a
+    // flat std::vector<TreeNode::Ptr> whose element-destruction order is
+    // unspecified (libstdc++ tears down front-to-back, libc++ back-to-front),
+    // so the child can outlive or predecease this decorator. halt() ->
+    // DecoratorNode::halt() -> resetChild() dereferences that child and
+    // segfaults on libc++ (macOS). This mirrors TimeoutNode's destructor.
+    // Join the timer thread here: timer_ is the first member, so it is destroyed
+    // after delay_mutex_, which its handler locks.
+    timer_.stop();
   }
 
   DelayNode(const DelayNode&) = delete;
@@ -58,6 +67,7 @@ public:
   void halt() override;
 
 private:
+  // Member order is frozen for ABI compatibility: do not reorder.
   TimerQueue<> timer_;
   uint64_t timer_id_;
 

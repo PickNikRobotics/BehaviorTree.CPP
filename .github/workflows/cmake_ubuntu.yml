@@ -3,7 +3,8 @@ name: cmake Ubuntu
 on:
   push:
     branches:
-      - main
+      - master
+      - main-picknik
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -23,7 +24,7 @@ jobs:
         os: [ubuntu-22.04]
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Install Conan
       id: conan
@@ -50,11 +51,43 @@ jobs:
     - name: run test (Linux)
       run: ctest --test-dir build/${{env.BUILD_TYPE}}
 
+    - name: Check generated schemas are up to date
+      run: |
+        ./build/${{env.BUILD_TYPE}}/tools/bt4_picknik_generate_xsd         > /tmp/bt4.xsd
+        ./build/${{env.BUILD_TYPE}}/tools/bt4_picknik_generate_schematron  > /tmp/bt4.sch
+        fail=0
+        diff tools/generated/bt4.xsd /tmp/bt4.xsd || \
+          { echo "XSD is stale - regenerate: ./build/Release/tools/bt4_picknik_generate_xsd > tools/generated/bt4.xsd"; fail=1; }
+        diff tools/generated/bt4.sch /tmp/bt4.sch || \
+          { echo "Schematron is stale - regenerate: ./build/Release/tools/bt4_picknik_generate_schematron > tools/generated/bt4.sch"; fail=1; }
+        exit $fail
+
+  # USE_VENDORED_JSON=OFF, with the oldest supported nlohmann_json (3.10.5 on 22.04)
+  system-json:
+    runs-on: ubuntu-22.04
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y nlohmann-json3-dev libzmq3-dev libsqlite3-dev libgtest-dev
+
+    - name: Configure CMake
+      run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DUSE_VENDORED_JSON=OFF
+
+    - name: Build
+      run: cmake --build build --parallel $(nproc)
+
+    - name: run test
+      run: ctest --test-dir build --output-on-failure
+
   coverage:
     runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0  # Full history needed by SonarCloud
 
